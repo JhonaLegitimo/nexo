@@ -40,6 +40,7 @@ final class CanvasView: NSView {
     var animationTimer: Timer?
     var spaceDown = false
     var tracking: NSTrackingArea?
+    var fingerPinch = FingerPinch()
 
     var session: EditSession?
     var editorHost: EditorHost?
@@ -55,6 +56,8 @@ final class CanvasView: NSView {
         super.init(frame: .zero)
         // Las flechas y tarjetas no deben pintar sobre la barra lateral.
         clipsToBounds = true
+        // Los dedos del trackpad, para el pellizco cuando Nexo no está delante.
+        allowedTouchTypes = [.indirect]
     }
 
     required init?(coder: NSCoder) {

@@ -322,6 +322,15 @@ extension CanvasView {
     }
 
     override func scrollWheel(with event: NSEvent) {
+        // Con dos dedos apoyados macOS aún no sabe si será desplazamiento o
+        // pellizco; si lo cancela sin empezar, no era desplazamiento.
+        if event.phase.contains(.mayBegin) {
+            fingerPinch = FingerPinch()
+        } else if event.phase.contains(.began) {
+            fingerPinch.allowed = false
+        } else if event.phase.contains(.cancelled) {
+            fingerPinch.allowed = true
+        }
         let v = convert(event.locationInWindow, from: nil)
         if event.modifierFlags.contains(.command) || event.modifierFlags.contains(.control) {
             let delta = event.hasPreciseScrollingDeltas ? event.scrollingDeltaY * 0.01 : event.scrollingDeltaY * 0.08
@@ -339,16 +348,74 @@ extension CanvasView {
         viewportChanged()
     }
 
-    override func magnify(with event: NSEvent) {
-        zoom(to: scale * (1 + event.magnification), around: convert(event.locationInWindow, from: nil))
+    /// Pellizco. Lo reparte el panel (FloatingPanel.sendEvent), esté el puntero sobre
+    /// el lienzo, una tarjeta en edición o las barras.
+    func pinch(_ magnification: CGFloat, at windowPoint: CGPoint) {
+        fingerPinch.systemSeen = true
+        zoom(to: scale * (1 + magnification), around: zoomAnchor(windowPoint))
     }
 
-    override func smartMagnify(with event: NSEvent) {
+    // MARK: Pellizco con los dedos
+
+    // macOS manda su pellizco solo a la app que está delante. Si Nexo no lo está
+    // (no se dejó activar), el zoom sale de la distancia entre los dos dedos, y
+    // solo cuando macOS ya descartó que fuera un desplazamiento.
+
+    override func touchesBegan(with event: NSEvent) {
+        fingerPinch.lastDistance = nil
+    }
+
+    override func touchesMoved(with event: NSEvent) {
+        guard fingerPinch.allowed, !fingerPinch.systemSeen, !NSApp.isFrontmost else {
+            fingerPinch.lastDistance = nil
+            return
+        }
+        let touches = event.touches(matching: .touching, in: self)
+        guard touches.count == 2 else {
+            fingerPinch.lastDistance = nil
+            return
+        }
+        // En puntos del trackpad: las posiciones normalizadas deforman la distancia.
+        let p = touches.map {
+            CGPoint(x: $0.normalizedPosition.x * $0.deviceSize.width, y: $0.normalizedPosition.y * $0.deviceSize.height)
+        }
+        let distance = hypot(p[0].x - p[1].x, p[0].y - p[1].y)
+        if let last = fingerPinch.lastDistance, last > 1, distance > 1 {
+            if !fingerPinch.logged {  // DIAGNÓSTICO-PELLIZCO
+                fingerPinch.logged = true
+                GestureLog.write("  pellizco con los dedos (Nexo no está delante)")
+            }
+            let anchor = convert(window?.mouseLocationOutsideOfEventStream ?? .zero, from: nil)
+            zoom(to: scale * distance / last, around: bounds.contains(anchor) ? anchor : bounds.center)
+        }
+        fingerPinch.lastDistance = distance
+    }
+
+    override func touchesEnded(with event: NSEvent) {
+        fingerPinch.lastDistance = nil
+        if event.touches(matching: .touching, in: self).isEmpty {
+            fingerPinch.allowed = false
+        }
+    }
+
+    override func touchesCancelled(with event: NSEvent) {
+        fingerPinch.lastDistance = nil
+        fingerPinch.allowed = false
+    }
+
+    /// Doble toque con dos dedos: tamaño real o ver todo.
+    func smartZoom(at windowPoint: CGPoint) {
         if abs(scale - 1) > 0.01 {
-            zoom(to: 1, around: convert(event.locationInWindow, from: nil))
+            zoom(to: 1, around: zoomAnchor(windowPoint))
         } else {
             zoomToFit(maxScale: 1.5)
         }
+    }
+
+    /// El zoom se centra en el puntero, o en el centro del lienzo si está fuera.
+    private func zoomAnchor(_ windowPoint: CGPoint) -> CGPoint {
+        let p = convert(windowPoint, from: nil)
+        return bounds.contains(p) ? p : bounds.center
     }
 
     // MARK: Teclado
@@ -788,6 +855,9 @@ extension CanvasView {
                     self?.select(id)
                     self?.addSibling()
                 })
+                menu.addItem(ActionItem("Lista de verificación", key: "l", modifiers: [.command, .shift]) { [weak self] in
+                    self?.toggleChecklist()
+                })
                 menu.addItem(.separator())
             }
             menu.addItem(colorMenu())
@@ -856,4 +926,14 @@ extension CanvasView {
         item.submenu = menu
         return item
     }
+}
+
+/// Estado del pellizco calculado con los dedos (ver `touchesMoved`).
+struct FingerPinch {
+    /// macOS canceló el desplazamiento sin empezarlo: no era desplazamiento.
+    var allowed = false
+    /// Llegó el pellizco de macOS (Nexo está delante): no hace falta calcularlo.
+    var systemSeen = false
+    var lastDistance: CGFloat?
+    var logged = false  // DIAGNÓSTICO-PELLIZCO
 }

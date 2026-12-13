@@ -348,4 +348,64 @@ final class CardLayout {
         }
         return lines.joined(separator: "\n")
     }
+
+    /// ¿Todas las líneas con texto (sin contar los títulos) son casillas?
+    static func isChecklist(_ lines: [String]) -> Bool {
+        let content = lines.filter { (line: String) -> Bool in
+            let rest = String(line.drop { $0 == " " || $0 == "\t" })
+            return !rest.trimmingCharacters(in: .whitespaces).isEmpty && CardStyle.headingLevel(rest) == nil
+        }
+        return !content.isEmpty && content.allSatisfy { (line: String) -> Bool in
+            let rest = line.drop { $0 == " " || $0 == "\t" }
+            return (checkOpen + checkDone).contains { rest.hasPrefix($0) }
+        }
+    }
+
+    /// ⇧⌘L, como en Notas: pone una casilla al principio de cada línea (las viñetas
+    /// y los números pasan a casilla) o, con `on` en falso, las quita. Los títulos
+    /// no cambian y una línea vacía solo recibe casilla si es la única.
+    static func setChecklist(_ lines: [String], on: Bool) -> [String] {
+        lines.map { (line: String) -> String in
+            let indent = String(line.prefix { $0 == " " || $0 == "\t" })
+            let rest = String(line.dropFirst(indent.count))
+            if CardStyle.headingLevel(rest) != nil {
+                return line
+            }
+            let check = (checkOpen + checkDone).first { rest.hasPrefix($0) }
+            if !on {
+                guard let check else { return line }
+                return indent + String(rest.dropFirst(check.count))
+            }
+            if check != nil {
+                return line
+            }
+            if rest.trimmingCharacters(in: .whitespaces).isEmpty {
+                return lines.count == 1 ? indent + "- [ ] " : line
+            }
+            if let bullet = bullets.first(where: { rest.hasPrefix($0) }) {
+                return indent + "- [ ] " + String(rest.dropFirst(bullet.count))
+            }
+            if let number = numberedPrefixLength(rest) {
+                return indent + "- [ ] " + String(rest.dropFirst(number))
+            }
+            return indent + "- [ ] " + rest
+        }
+    }
+
+    /// Largo de «1. » o «1) » al principio de `s`.
+    private static func numberedPrefixLength(_ s: String) -> Int? {
+        let digits = s.prefix { $0.isASCII && $0.isNumber }.count
+        guard (1...3).contains(digits) else { return nil }
+        let after = s.dropFirst(digits)
+        return after.hasPrefix(". ") || after.hasPrefix(") ") ? digits + 2 : nil
+    }
+
+    /// ¿Sin texto, o solo con viñetas o casillas vacías?
+    static func isBlank(_ text: String) -> Bool {
+        let markers = Set((checkOpen + checkDone + bullets).map { $0.trimmingCharacters(in: .whitespaces) })
+        return text.components(separatedBy: "\n").allSatisfy { (line: String) -> Bool in
+            let rest = line.trimmingCharacters(in: .whitespacesAndNewlines)
+            return rest.isEmpty || markers.contains(rest)
+        }
+    }
 }

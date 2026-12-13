@@ -6,6 +6,7 @@ final class PanelController: NSObject, NSWindowDelegate {
     private(set) var panel: FloatingPanel?
     private var root: RootView?
     private var releaseTimer: Timer?
+    private var gestureLogMonitor: Any?  // DIAGNÓSTICO-PELLIZCO
     private(set) var currentBoard: String?
     var openSettings: (() -> Void)?
 
@@ -19,6 +20,13 @@ final class PanelController: NSObject, NSWindowDelegate {
         self.bridge = bridge
         super.init()
         bridge.onSaveIssues = { [weak self] reports in self?.handleSaveIssues(reports) }
+        startGestureLog()  // DIAGNÓSTICO-PELLIZCO
+    }
+
+    deinit {
+        if let gestureLogMonitor {
+            NSEvent.removeMonitor(gestureLogMonitor)
+        }
     }
 
     // MARK: Mostrar y ocultar
@@ -34,14 +42,22 @@ final class PanelController: NSObject, NSWindowDelegate {
     func show() {
         releaseTimer?.invalidate()
         releaseTimer = nil
+        if NSApp.isHidden {
+            NSApp.unhideWithoutActivation()
+        }
         let panel = ensurePanel()
-        let wasVisible = panel.isVisible
+        let wasMinimized = panel.isMiniaturized
+        let wasVisible = panel.isVisible || wasMinimized
+        if wasMinimized {
+            panel.deminiaturize(nil)
+        }
         if !wasVisible {
             position(panel)
         }
         panel.level = Prefs.shared.alwaysOnTop ? .floating : .normal
         panel.orderFrontRegardless()
         panel.makeKey()
+        activateApp()
         if !wasVisible {
             refreshFromDisk()
             if let canvas, !(panel.firstResponder is NSText) {
@@ -58,6 +74,11 @@ final class PanelController: NSObject, NSWindowDelegate {
         panel.orderOut(nil)
         bridge.flushNow()
         scheduleRelease()
+        // Si Nexo estaba delante, el foco vuelve a la app de antes, salvo que
+        // quede otra ventana de Nexo abierta (Ajustes).
+        if NSApp.isFrontmost, !NSApp.windows.contains(where: { $0.isVisible && $0.canBecomeMain }) {
+            NSApp.hide(nil)
+        }
     }
 
     func prepareForQuit() {
@@ -75,6 +96,8 @@ final class PanelController: NSObject, NSWindowDelegate {
         panel.delegate = self
         panel.onKeyEquivalent = { [weak self] event in self?.handleKeyEquivalent(event) ?? false }
         panel.onClose = { [weak self] in self?.hide() }
+        panel.onZoomGesture = { [weak self] event in self?.zoomGesture(event) }
+        panel.onInteraction = { [weak self] in self?.bringToFront() }
         let root = RootView(controller: self, bridge: bridge)
         panel.contentView = root
         self.panel = panel
@@ -127,6 +150,15 @@ final class PanelController: NSObject, NSWindowDelegate {
         if let panel, panel.isVisible {
             Prefs.shared.panelFrame = panel.frame
         }
+    }
+
+    // DIAGNÓSTICO-PELLIZCO: cuándo gana o pierde el foco el panel.
+    func windowDidBecomeKey(_ notification: Notification) {
+        GestureLog.write("  el panel gana el foco · app delante: \(frontAppName)")
+    }
+
+    func windowDidResignKey(_ notification: Notification) {
+        GestureLog.write("  el panel pierde el foco · app delante: \(frontAppName)")
     }
 
     func windowDidMove(_ notification: Notification) {
@@ -352,6 +384,9 @@ final class PanelController: NSObject, NSWindowDelegate {
         menu.addItem(ActionItem("Nuevo tablero", key: "n", modifiers: [.command, .shift]) { [weak self] in self?.createBoard() })
         menu.addItem(ActionItem("Ordenar tarjetas", key: "o", modifiers: [.command, .shift]) { [weak self] in self?.canvas?.arrange() })
         menu.addItem(ActionItem("Pegar como lista", key: "v") { [weak self] in self?.canvas?.pasteList() })
+        menu.addItem(ActionItem("Lista de verificación", key: "l", modifiers: [.command, .shift]) { [weak self] in
+            self?.canvas?.toggleChecklist()
+        })
         menu.addItem(.separator())
         menu.addItem(ActionItem("Ver todo el tablero", key: "1") { [weak self] in self?.canvas?.zoomToFit() })
         menu.addItem(ActionItem("Tamaño real", key: "0") { [weak self] in self?.canvas?.zoomTo(1) })
@@ -373,11 +408,91 @@ final class PanelController: NSObject, NSWindowDelegate {
         Tab: idea conectada  ·  ⇧Tab: idea hermana  ·  Esc: terminar
         Arrastra un punto del borde hasta otra tarjeta para unirlas
         ⌘V: pegar lista (la sangría se vuelve flecha)  ·  ⇧⌘O: ordenar
+        ⇧⌘L: casillas  ·  «- » al empezar: viñeta  ·  ↩ continúa la lista
         ⌘N: nueva idea  ·  ⇧⌘N: nuevo tablero  ·  ⌘D: duplicar  ·  ⌘F: buscar
         Flechas: moverse entre tarjetas  ·  ⌥ + flechas: mover la tarjeta
-        Pellizco o ⌘ + rueda: zoom  ·  ⌘1: ver todo  ·  Espacio + arrastrar: desplazar
+        Pellizco, ⌘ + rueda o ⌘+ / ⌘-: zoom  ·  ⌘1: ver todo
+        Espacio + arrastrar: desplazar el lienzo
         """
-        root?.banner.show(text, seconds: 30)
+        root?.banner.show(text, seconds: 30, lines: 0)
+    }
+
+    // MARK: Pellizco
+
+    /// Pellizco o doble toque que llega al panel: siempre hace zoom en el lienzo.
+    private func zoomGesture(_ event: NSEvent) {
+        guard let canvas else { return }
+        let before = canvas.scale
+        if event.type == .smartMagnify {
+            canvas.smartZoom(at: event.locationInWindow)
+        } else {
+            canvas.pinch(event.magnification, at: event.locationInWindow)
+        }
+        // DIAGNÓSTICO-PELLIZCO
+        if event.type == .smartMagnify || !event.phase.isDisjoint(with: [.began, .ended, .cancelled]) {
+            GestureLog.write("  lienzo: escala \(String(format: "%.2f → %.2f", before, canvas.scale))")
+        }
+    }
+
+    // MARK: Nexo delante
+
+    /// macOS manda el pellizco del trackpad solo a la app que está delante, no a la
+    /// ventana con el foco del teclado (el desplazamiento sí va a la que está bajo
+    /// el puntero). El panel se abre sin activar Nexo para no cambiar de escritorio,
+    /// así que al usarlo (clic o dos dedos sobre él) Nexo pasa delante.
+    private func bringToFront() {
+        guard let panel, panel.isVisible else { return }
+        if !panel.isKeyWindow {
+            panel.makeKey()
+        }
+        activateApp()
+    }
+
+    /// Activar Nexo no cambia de escritorio: es una app sin Dock y su panel ya está
+    /// en el escritorio actual.
+    private func activateApp() {
+        guard !NSApp.isFrontmost else { return }
+        GestureLog.write("  Nexo pasa delante (estaba \(frontAppName))")  // DIAGNÓSTICO-PELLIZCO
+        NSApp.activate()
+        // DIAGNÓSTICO-PELLIZCO: ¿lo aceptó macOS?
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) { [weak self] in
+            guard let self else { return }
+            GestureLog.write("  después de activar, delante: \(self.frontAppName)")
+        }
+    }
+
+    // DIAGNÓSTICO-PELLIZCO: registro de lo que llega a Nexo (sin cambiarlo).
+    private func startGestureLog() {
+        GestureLog.write("— Nexo arrancó (versión con registro de gestos) —")
+        gestureLogMonitor = NSEvent.addLocalMonitorForEvents(matching: [.magnify, .smartMagnify, .scrollWheel]) { [weak self] event in
+            self?.logArrival(event)
+            return event
+        }
+    }
+
+    // DIAGNÓSTICO-PELLIZCO: registro de lo que llega a Nexo.
+    private func logArrival(_ event: NSEvent) {
+        guard GestureLog.isWorthLogging(event) else { return }
+        var line = "Nexo recibió: \(GestureLog.describe(event))"
+        if let panel, event.window === panel {
+            line += " en el panel"
+            if let frameView = panel.contentView?.superview, let hit = frameView.hitTest(event.locationInWindow) {
+                line += " sobre \(type(of: hit))"
+            }
+        } else {
+            line += " en otra ventana de Nexo"
+        }
+        GestureLog.write(line + " · " + focusState)
+    }
+
+    // DIAGNÓSTICO-PELLIZCO
+    private var focusState: String {
+        "foco en el panel: \(panel?.isKeyWindow == true ? "sí" : "no") · Nexo activa: \(NSApp.isActive ? "sí" : "no") · app delante: \(frontAppName)"
+    }
+
+    // DIAGNÓSTICO-PELLIZCO
+    private var frontAppName: String {
+        NSWorkspace.shared.frontmostApplication?.localizedName ?? "?"
     }
 
     // MARK: Atajos con ⌘ (el panel no activa la app, así que se atienden aquí)
@@ -401,6 +516,8 @@ final class PanelController: NSObject, NSWindowDelegate {
             canvas?.duplicateSelection()
         case "o" where shift:
             canvas?.arrange()
+        case "l" where shift:
+            canvas?.toggleChecklist()
         case "=", "+":
             canvas?.zoomStep(in: true)
         case "-":

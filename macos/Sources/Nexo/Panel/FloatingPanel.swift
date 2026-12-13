@@ -7,10 +7,15 @@ final class FloatingPanel: NSPanel {
     var onKeyEquivalent: ((NSEvent) -> Bool)?
     /// El botón de cerrar solo oculta.
     var onClose: (() -> Void)?
+    /// Pellizco y doble toque con dos dedos: van al lienzo, esté donde esté el puntero.
+    var onZoomGesture: ((NSEvent) -> Void)?
+    /// Empiezas a usar el panel: un clic, o dos dedos apoyados en el trackpad
+    /// (puede empezar un pellizco).
+    var onInteraction: (() -> Void)?
 
     init(contentRect: NSRect) {
         super.init(contentRect: contentRect,
-                   styleMask: [.titled, .closable, .resizable, .fullSizeContentView, .nonactivatingPanel],
+                   styleMask: [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView, .nonactivatingPanel],
                    backing: .buffered, defer: true)
         isFloatingPanel = true
         hidesOnDeactivate = false
@@ -24,8 +29,6 @@ final class FloatingPanel: NSPanel {
         animationBehavior = .utilityWindow
         tabbingMode = .disallowed
         minSize = NSSize(width: 520, height: 360)
-        standardWindowButton(.miniaturizeButton)?.isHidden = true
-        standardWindowButton(.zoomButton)?.isHidden = true
     }
 
     override var canBecomeKey: Bool { true }
@@ -40,5 +43,26 @@ final class FloatingPanel: NSPanel {
 
     override func performClose(_ sender: Any?) {
         onClose?()
+    }
+
+    override func sendEvent(_ event: NSEvent) {
+        switch event.type {
+        case .magnify, .smartMagnify:
+            if let onZoomGesture {
+                onZoomGesture(event)
+                return
+            }
+        case .leftMouseDown, .rightMouseDown, .otherMouseDown:
+            onInteraction?()
+        case .scrollWheel:
+            // Al apoyar dos dedos llega un desplazamiento «puede empezar», antes
+            // de saber si será desplazamiento o pellizco.
+            if event.phase.contains(.mayBegin) {
+                onInteraction?()
+            }
+        default:
+            break
+        }
+        super.sendEvent(event)
     }
 }

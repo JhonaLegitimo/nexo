@@ -43,6 +43,14 @@ func newGroup() -> String {
     UUID().uuidString
 }
 
+extension NSApplication {
+    /// Si Nexo es la app que está delante. `isActive` no sirve para esto: con el
+    /// panel como ventana con foco dice que sí aunque delante esté otra app.
+    var isFrontmost: Bool {
+        NSWorkspace.shared.frontmostApplication?.processIdentifier == ProcessInfo.processInfo.processIdentifier
+    }
+}
+
 extension NSView {
     var isDarkMode: Bool {
         effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua

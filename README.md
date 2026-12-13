@@ -34,6 +34,13 @@ cargo test -p nexo-core
 - **Esquina de abajo a la derecha**: deja el ratón ahí un instante. La esquina se elige en Ajustes.
 - **Icono en la barra de menús**: un clic muestra u oculta el panel; con clic derecho tienes Ajustes y Salir.
 - **Esc** (sin nada seleccionado) o el mismo atajo lo ocultan.
+- La ventana tiene los tres botones de siempre: cerrar (oculta el panel), minimizar
+  (⌘M; vuelve con el atajo o desde el Dock) y ampliar (llena la pantalla y, con otro
+  clic, vuelve a su tamaño).
+
+Nexo no aparece en el Dock: así puede abrirse sobre una app a pantalla completa sin
+cambiarte de escritorio. Al usar el panel (clic o dos dedos encima) pasa a ser la app
+de delante, porque macOS solo manda el pellizco del trackpad a esa app.
 
 Para que la esquina no choque con la de macOS, quita «Nota rápida» en
 Ajustes del Sistema › Escritorio y Dock › Esquinas activas.
@@ -52,11 +59,11 @@ listo, marca «Abrir Nexo al iniciar sesión» en Ajustes (clic derecho en el ic
 | Flecha | Doble clic: etiqueta. Clic derecho: invertir, puntas, color. ⌫ la borra |
 | Pegar lista | ⌘V con texto copiado de Notas u otra app: cada línea es una tarjeta y la sangría se vuelve flecha |
 | Ordenar | Botón «Ordenar» o ⇧⌘O (se deshace con ⌘Z) |
-| Casillas | Escribe `- [ ] tarea`; se marca con un clic |
+| Casillas | ⇧⌘L, como en Notas: en la línea donde escribes, en las tarjetas elegidas o en una idea nueva (otra vez ⇧⌘L las quita). También vale escribir `- [ ] tarea`. ↩ crea la siguiente y ↩ en una vacía termina la lista. Se marca con un clic |
 | Formato | `# Título`, `- viñeta`, `**negrita**` |
 | Color, duplicar, traer al frente | Clic derecho en la tarjeta; ⌘D duplica |
 | Moverse | Flechas entre tarjetas; ⌥ + flechas mueve la tarjeta |
-| Zoom | Pellizco o ⌘ + rueda; ⌘1 ver todo; ⌘0 tamaño real; Espacio + arrastrar desplaza |
+| Zoom | Pellizco en cualquier parte del panel, también si vienes de otra app; ⌘ + rueda; ⌘+ / ⌘-; ⌘1 ver todo; ⌘0 tamaño real; Espacio + arrastrar desplaza |
 | Buscar en todo | ⌘F (no distingue acentos ni mayúsculas: «accion» encuentra «Acción») |
 | Tableros | Barra lateral (⌃⌘S): + nuevo, doble clic renombra, clic derecho mueve a la papelera |
 

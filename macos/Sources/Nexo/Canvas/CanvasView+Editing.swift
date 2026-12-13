@@ -92,8 +92,9 @@ extension CanvasView: NSTextViewDelegate, NSTextFieldDelegate {
             window?.makeFirstResponder(self)
         }
         host.removeFromSuperview()
-        if current.isNew, text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty, model?.cards[current.cardId] != nil {
-            // Una idea nueva que se quedó vacía no deja rastro (ni paso de deshacer).
+        if current.isNew, CardLayout.isBlank(text), model?.cards[current.cardId] != nil {
+            // Una idea nueva que se quedó vacía (o solo con una casilla o viñeta sin
+            // texto) no deja rastro (ni paso de deshacer).
             perform(.delete(ids: [current.cardId]), group: current.group)
             select(nil)
         } else {
@@ -213,6 +214,63 @@ extension CanvasView: NSTextViewDelegate, NSTextFieldDelegate {
         let next = marker.contains("[") ? "- [ ] " : marker
         textView.insertText("\n" + indent + next, replacementRange: selection)
         return true
+    }
+
+    // MARK: Casillas (⇧⌘L)
+
+    /// ⇧⌘L, como en Notas: casillas en las líneas que se escriben, en las tarjetas
+    /// elegidas o, si no hay ninguna, en una idea nueva.
+    func toggleChecklist() {
+        if session != nil {
+            toggleChecklistInEditor()
+            return
+        }
+        guard let model else { return }
+        let ids = selectedCards.filter { model.cards[$0]?.kind == "text" }.sorted()
+        guard !ids.isEmpty else {
+            newCardAtCenter()
+            if session != nil {
+                toggleChecklistInEditor()
+            }
+            return
+        }
+        // Si ya son todas casillas, se quitan; si no, se ponen en todas las líneas.
+        let allLines = ids.flatMap { (model.cards[$0]?.text ?? "").components(separatedBy: "\n") }
+        let on = !CardLayout.isChecklist(allLines)
+        let group = newGroup()
+        for id in ids {
+            guard let text = model.cards[id]?.text else { continue }
+            let changed = CardLayout.setChecklist(text.components(separatedBy: "\n"), on: on).joined(separator: "\n")
+            if changed != text {
+                perform(.setText(id: id, text: changed), group: group)
+            }
+        }
+    }
+
+    /// Casillas en las líneas del cursor o de la selección, con su paso de deshacer.
+    private func toggleChecklistInEditor() {
+        guard let textView = editorHost?.textView, !textView.hasMarkedText() else { return }
+        let ns = textView.string as NSString
+        let selection = textView.selectedRange()
+        var range = ns.lineRange(for: selection)
+        var block = ns.substring(with: range)
+        if block.hasSuffix("\n") {
+            block.removeLast()
+            range.length -= 1
+        }
+        let lines = block.components(separatedBy: "\n")
+        let changed = CardLayout.setChecklist(lines, on: !CardLayout.isChecklist(lines)).joined(separator: "\n")
+        guard changed != block, textView.shouldChangeText(in: range, replacementString: changed) else { return }
+        textView.textStorage?.replaceCharacters(in: range, with: changed)
+        textView.didChangeText()
+        let length = (changed as NSString).length
+        if selection.length == 0, lines.count == 1 {
+            // El cursor sigue junto a la misma letra.
+            let fromEnd = NSMaxRange(range) - selection.location
+            textView.setSelectedRange(NSRange(location: max(range.location, range.location + length - fromEnd), length: 0))
+        } else {
+            textView.setSelectedRange(NSRange(location: range.location, length: length))
+        }
     }
 
     // MARK: Etiqueta de una flecha

@@ -117,8 +117,8 @@ final class TopBar: NSView {
         let h = bounds.height
         let size: CGFloat = 28
         let y = (h - size) / 2
-        // Sin barra lateral hay que dejar sitio al botón de cerrar.
-        var x: CGFloat = sidebarShown ? 10 : 70
+        // Sin barra lateral hay que dejar sitio a los tres botones de la ventana.
+        var x: CGFloat = sidebarShown ? 10 : 80
         sidebarButton.frame = NSRect(x: x, y: y, width: size, height: size)
         x += size + 8
         var right = bounds.width - 10
@@ -188,8 +188,11 @@ final class BannerView: NSView {
 
     override var isFlipped: Bool { true }
 
-    func show(_ text: String, actionTitle: String? = nil, action: (() -> Void)? = nil, seconds: TimeInterval = 9) {
+    /// `lines`: líneas como máximo; 0 las muestra todas (la ayuda de atajos).
+    func show(_ text: String, actionTitle: String? = nil, action: (() -> Void)? = nil, seconds: TimeInterval = 9,
+              lines: Int = 3) {
         label.stringValue = text
+        label.maximumNumberOfLines = lines
         self.action = action
         actionButton.title = actionTitle ?? ""
         actionButton.isHidden = actionTitle == nil
@@ -220,7 +223,8 @@ final class BannerView: NSView {
         let buttonWidth = actionButton.isHidden ? 0 : actionButton.fittingSize.width + 8
         let labelWidth = width - 24 - 22 - buttonWidth
         label.preferredMaxLayoutWidth = labelWidth
-        let labelHeight = max(16, label.sizeThatFits(NSSize(width: labelWidth, height: 200)).height)
+        let fitted = label.sizeThatFits(NSSize(width: labelWidth, height: 1000)).height
+        let labelHeight = min(max(16, fitted), max(16, area.height - 50))
         let height = max(36, labelHeight + 18)
         frame = NSRect(x: area.midX - width / 2, y: area.maxY - height - 16, width: width, height: height)
         label.frame = NSRect(x: 12, y: (height - labelHeight) / 2, width: labelWidth, height: labelHeight)

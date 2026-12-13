@@ -79,7 +79,7 @@ final class SidebarView: NSView, NSTableViewDataSource, NSTableViewDelegate, NSS
         super.layout()
         let b = bounds
         effect.frame = b
-        // Arriba queda sitio para el botón de cerrar del panel.
+        // Arriba queda sitio para los botones de la ventana.
         search.frame = NSRect(x: 10, y: RootView.barHeight + 2, width: b.width - 20, height: 26)
         let bottom: CGFloat = 36
         scroll.frame = NSRect(x: 0, y: search.frame.maxY + 8, width: b.width, height: max(0, b.height - search.frame.maxY - 8 - bottom))
