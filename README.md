@@ -1,0 +1,99 @@
+# Nexo
+
+Notas como tarjetas conectadas con flechas, para listas de ideas y sus relaciones.
+Reemplaza a Notas para ese uso: se abre encima de lo que estés haciendo, en
+cualquier escritorio o sobre una app a pantalla completa, sin cambiarte de pantalla,
+y gasta menos memoria.
+
+- **Núcleo en Rust** (`core/`): tableros, guardado, deshacer, búsqueda, «Ordenar» y «pegar lista».
+- **Interfaz nativa en Swift/AppKit** (`macos/`): un panel flotante, el lienzo y la barra lateral.
+- **Tus notas son archivos normales**: `~/Nexo/*.canvas`, en formato [JSON Canvas](https://jsoncanvas.org),
+  que también abre Obsidian.
+
+## Compilar e instalar
+
+Requisitos: macOS 14 o posterior, Rust (`cargo`) y las Command Line Tools de Apple
+(`xcode-select --install`). No hace falta Xcode.
+
+```bash
+./scripts/build.sh      # crea build/Nexo.app
+./scripts/install.sh    # la copia a ~/Applications y la abre
+```
+
+Después de cambiar el código, vuelve a correr `./scripts/build.sh` antes de `install.sh`.
+
+Pruebas del núcleo:
+
+```bash
+cargo test -p nexo-core
+```
+
+## Abrir Nexo
+
+- **⌃⌥N** desde cualquier app (se cambia en Ajustes).
+- **Esquina de abajo a la derecha**: deja el ratón ahí un instante. La esquina se elige en Ajustes.
+- **Icono en la barra de menús**: un clic muestra u oculta el panel; con clic derecho tienes Ajustes y Salir.
+- **Esc** (sin nada seleccionado) o el mismo atajo lo ocultan.
+
+Para que la esquina no choque con la de macOS, quita «Nota rápida» en
+Ajustes del Sistema › Escritorio y Dock › Esquinas activas.
+
+El atajo y la esquina solo funcionan mientras Nexo está abierto. Para tenerlo siempre
+listo, marca «Abrir Nexo al iniciar sesión» en Ajustes (clic derecho en el icono).
+
+## Uso
+
+| Acción | Cómo |
+| --- | --- |
+| Nueva idea | Doble clic en un espacio vacío, ⌘N o escribir directamente |
+| Editar | ↩ o doble clic sobre la tarjeta; Esc termina |
+| Idea conectada / hermana | Tab / ⇧Tab |
+| Unir dos tarjetas | Arrastra uno de los puntos del borde hasta otra tarjeta; si lo sueltas en vacío, crea una idea conectada |
+| Flecha | Doble clic: etiqueta. Clic derecho: invertir, puntas, color. ⌫ la borra |
+| Pegar lista | ⌘V con texto copiado de Notas u otra app: cada línea es una tarjeta y la sangría se vuelve flecha |
+| Ordenar | Botón «Ordenar» o ⇧⌘O (se deshace con ⌘Z) |
+| Casillas | Escribe `- [ ] tarea`; se marca con un clic |
+| Formato | `# Título`, `- viñeta`, `**negrita**` |
+| Color, duplicar, traer al frente | Clic derecho en la tarjeta; ⌘D duplica |
+| Moverse | Flechas entre tarjetas; ⌥ + flechas mueve la tarjeta |
+| Zoom | Pellizco o ⌘ + rueda; ⌘1 ver todo; ⌘0 tamaño real; Espacio + arrastrar desplaza |
+| Buscar en todo | ⌘F (no distingue acentos ni mayúsculas: «accion» encuentra «Acción») |
+| Tableros | Barra lateral (⌃⌘S): + nuevo, doble clic renombra, clic derecho mueve a la papelera |
+
+El menú ⋯ del panel tiene la lista completa de atajos.
+
+## Dónde se guardan las notas
+
+- Cada tablero es `~/Nexo/<título>.canvas`; la carpeta se cambia en Ajustes.
+- Se guarda solo, medio segundo después de cada cambio, al ocultar el panel y al salir.
+- Lo que eliminas va a `~/Nexo/.papelera/`.
+- Si editas un tablero en otra app (Obsidian) mientras Nexo tiene cambios sin guardar,
+  tu versión se guarda aparte como «Título (conflicto fecha).canvas» y Nexo te avisa.
+
+## Memoria
+
+Medido con `footprint` en esta Mac (macOS 27, Apple Silicon):
+
+| | Memoria |
+| --- | --- |
+| Nexo con el panel abierto | ~23 MB |
+| Nexo con un tablero de 300 tarjetas a la vista | ~44 MB |
+| Nexo oculto más de 10 minutos | ~17 MB |
+| Notas recién abierta, en segundo plano | ~56–63 MB |
+
+Tras 10 minutos oculto, Nexo libera la ventana y la vuelve a crear al instante cuando lo abres.
+En reposo no usa CPU.
+
+## Estructura
+
+```
+core/            núcleo Rust (nexo-core): canvas, store, board, layout, paste, search
+uniffi-bindgen/  genera los enlaces Swift del núcleo
+macos/           app AppKit (Swift Package): panel, lienzo, barra lateral, ajustes
+scripts/         build.sh, install.sh, make-icon.swift
+```
+
+## Pendiente
+
+Importar desde Notas, sincronizar con iCloud o el iPhone, imágenes y adjuntos,
+grupos o marcos, enlaces entre tableros y exportar a PNG o PDF.

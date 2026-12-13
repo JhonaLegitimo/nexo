@@ -1,0 +1,282 @@
+import AppKit
+
+/// Contenedor del editor. Su `bounds` se escala con el zoom del lienzo, así el
+/// texto se edita al mismo tamaño con el que se dibuja.
+final class EditorHost: NSView {
+    let textView: NSTextView
+
+    init() {
+        let storage = NSTextStorage()
+        let layoutManager = NSLayoutManager()
+        storage.addLayoutManager(layoutManager)
+        let container = NSTextContainer(size: NSSize(width: 200, height: CGFloat.greatestFiniteMagnitude))
+        container.widthTracksTextView = false
+        container.heightTracksTextView = false
+        container.lineFragmentPadding = 0
+        layoutManager.addTextContainer(container)
+        // TextKit 1, NSTextView nativo: acentos con teclas muertas, ñ, corrector y dictado.
+        textView = NSTextView(frame: NSRect(x: 0, y: 0, width: 200, height: 40), textContainer: container)
+        super.init(frame: .zero)
+        textView.isRichText = false
+        textView.importsGraphics = false
+        textView.allowsUndo = true
+        textView.drawsBackground = false
+        textView.isVerticallyResizable = false
+        textView.isHorizontallyResizable = false
+        textView.textContainerInset = NSSize(width: CardStyle.padX, height: CardStyle.padY)
+        textView.font = CardStyle.bodyFont
+        textView.textColor = .labelColor
+        textView.typingAttributes = CardStyle.editorAttributes
+        textView.isContinuousSpellCheckingEnabled = true
+        textView.focusRingType = .none
+        textView.usesFindBar = false
+        textView.insertionPointColor = .controlAccentColor
+        addSubview(textView)
+    }
+
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) no se usa")
+    }
+
+    override var isFlipped: Bool { true }
+}
+
+extension CanvasView: NSTextViewDelegate, NSTextFieldDelegate {
+    // MARK: Editar el texto de una tarjeta
+
+    func beginEditing(_ id: String, group: String? = nil, isNew: Bool = false) {
+        guard let model, let card = model.cards[id], card.kind == "text" else { return }
+        if session != nil {
+            endEditing()
+        }
+        if labelArrow != nil {
+            endLabelEdit(commit: true)
+        }
+        select(id)
+        let host = editorHost ?? makeEditorHost()
+        session = EditSession(cardId: id, group: group ?? newGroup(), isNew: isNew)
+        editorUndo = UndoManager()
+        let textView = host.textView
+        textView.string = card.text
+        restyleEditor()
+        textView.typingAttributes = CardStyle.editorAttributes
+        if host.superview == nil {
+            addSubview(host)
+        }
+        layoutEditor()
+        ensureVisible(model.rect(id) ?? .null)
+        window?.makeFirstResponder(textView)
+        textView.setSelectedRange(NSRange(location: (textView.string as NSString).length, length: 0))
+        needsDisplay = true
+    }
+
+    private func makeEditorHost() -> EditorHost {
+        let host = EditorHost()
+        host.textView.delegate = self
+        editorHost = host
+        return host
+    }
+
+    func endEditing() {
+        guard let current = session, let host = editorHost else { return }
+        let textView = host.textView
+        if textView.hasMarkedText() {
+            textView.unmarkText()
+        }
+        let text = textView.string
+        if let model, model.cards[current.cardId] != nil, model.cards[current.cardId]?.text != text {
+            perform(.setText(id: current.cardId, text: text), group: current.group)
+        }
+        session = nil
+        if window?.firstResponder === textView {
+            window?.makeFirstResponder(self)
+        }
+        host.removeFromSuperview()
+        if current.isNew, text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty, model?.cards[current.cardId] != nil {
+            // Una idea nueva que se quedó vacía no deja rastro (ni paso de deshacer).
+            perform(.delete(ids: [current.cardId]), group: current.group)
+            select(nil)
+        } else {
+            fitHeights([current.cardId])
+        }
+        needsDisplay = true
+    }
+
+    func layoutEditor() {
+        guard let current = session, let host = editorHost, let card = model?.cards[current.cardId] else { return }
+        let world = CGRect(x: card.x, y: card.y, width: card.width, height: card.height)
+        host.frame = viewRect(world)
+        host.bounds = CGRect(origin: .zero, size: world.size)
+        host.textView.frame = CGRect(origin: .zero, size: world.size)
+        host.textView.textContainer?.size = NSSize(width: max(10, world.width - 2 * CardStyle.padX),
+                                                   height: CGFloat.greatestFiniteMagnitude)
+    }
+
+    /// Títulos `#` más grandes mientras se escribe (el texto sigue siendo plano).
+    private func restyleEditor() {
+        guard let textView = editorHost?.textView, let storage = textView.textStorage, !textView.hasMarkedText() else { return }
+        let ns = storage.string as NSString
+        let all = NSRange(location: 0, length: ns.length)
+        storage.beginEditing()
+        storage.setAttributes(CardStyle.editorAttributes, range: all)
+        ns.enumerateSubstrings(in: all, options: [.byLines, .substringNotRequired]) { _, range, _, _ in
+            if let level = CardStyle.headingLevel(ns.substring(with: range)) {
+                storage.addAttribute(.font, value: CardStyle.headingFont(level), range: range)
+            }
+        }
+        storage.endEditing()
+    }
+
+    private func editorNeededHeight() -> CGFloat {
+        guard let textView = editorHost?.textView, let manager = textView.layoutManager,
+              let container = textView.textContainer else { return CardStyle.minHeight }
+        manager.ensureLayout(for: container)
+        let used = manager.usedRect(for: container).height
+        return max(CardStyle.minHeight, ceil(used + 2 * CardStyle.padY))
+    }
+
+    func textDidChange(_ notification: Notification) {
+        guard let current = session, let textView = editorHost?.textView,
+              notification.object as? NSTextView === textView, let model else { return }
+        if textView.hasMarkedText() {
+            return // a medio escribir un acento: se guarda al completarlo
+        }
+        restyleEditor()
+        let text = textView.string
+        if model.cards[current.cardId]?.text != text {
+            perform(.setText(id: current.cardId, text: text), group: current.group)
+        }
+        let height = editorNeededHeight()
+        if let card = model.cards[current.cardId], abs(card.height - height) >= 1,
+           let delta = try? bridge.core.fitHeights(board: model.id, fits: [HeightFit(id: current.cardId, height: height)]) {
+            model.apply(delta)
+            bridge.scheduleSave()
+        }
+        layoutEditor()
+        if let r = model.rect(current.cardId) {
+            ensureVisible(CGRect(x: r.minX, y: max(r.minY, r.maxY - 60), width: r.width, height: min(60, r.height)))
+        }
+        needsDisplay = true
+    }
+
+    func undoManager(for view: NSTextView) -> UndoManager? {
+        view === editorHost?.textView ? editorUndo : nil
+    }
+
+    func textView(_ textView: NSTextView, doCommandBy commandSelector: Selector) -> Bool {
+        guard textView === editorHost?.textView, let current = session else { return false }
+        switch commandSelector {
+        case #selector(NSResponder.cancelOperation(_:)), #selector(NSTextView.complete(_:)):
+            endEditing()
+            return true
+        case #selector(NSResponder.insertTab(_:)):
+            // Tab: termina y crea una idea conectada a esta.
+            endEditing()
+            if model?.cards[current.cardId] != nil {
+                select(current.cardId)
+                addChild()
+            }
+            return true
+        case #selector(NSResponder.insertBacktab(_:)):
+            endEditing()
+            if model?.cards[current.cardId] != nil {
+                select(current.cardId)
+                addSibling()
+            }
+            return true
+        case #selector(NSResponder.insertNewline(_:)):
+            if NSApp.currentEvent?.modifierFlags.contains(.command) == true {
+                endEditing()
+                return true
+            }
+            return continueList(textView)
+        default:
+            return false
+        }
+    }
+
+    /// ↩ en una viñeta o casilla empieza otra igual; en una vacía, la quita.
+    private func continueList(_ textView: NSTextView) -> Bool {
+        let ns = textView.string as NSString
+        let selection = textView.selectedRange()
+        guard selection.length == 0 else { return false }
+        let lineStart = ns.lineRange(for: NSRange(location: selection.location, length: 0)).location
+        let before = ns.substring(with: NSRange(location: lineStart, length: selection.location - lineStart))
+        let indent = String(before.prefix { $0 == " " || $0 == "\t" })
+        let rest = String(before.dropFirst(indent.count))
+        let markers = ["- [ ] ", "- [x] ", "- [X] ", "* [ ] ", "- ", "* ", "+ ", "• "]
+        guard let marker = markers.first(where: { rest.hasPrefix($0) }) else { return false }
+        if rest == marker {
+            textView.insertText("", replacementRange: NSRange(location: lineStart, length: selection.location - lineStart))
+            return true
+        }
+        let next = marker.contains("[") ? "- [ ] " : marker
+        textView.insertText("\n" + indent + next, replacementRange: selection)
+        return true
+    }
+
+    // MARK: Etiqueta de una flecha
+
+    func beginLabelEdit(_ id: String) {
+        guard let arrow = model?.arrows[id] else { return }
+        if session != nil {
+            endEditing()
+        }
+        let field = labelField ?? makeLabelField()
+        labelArrow = id
+        selectedCards = []
+        selectedArrows = [id]
+        field.stringValue = arrow.label ?? ""
+        if field.superview == nil {
+            addSubview(field)
+        }
+        layoutLabelField()
+        window?.makeFirstResponder(field)
+        field.currentEditor()?.selectAll(nil)
+        needsDisplay = true
+    }
+
+    private func makeLabelField() -> NSTextField {
+        let field = NSTextField(string: "")
+        field.font = CanvasView.labelFont
+        field.alignment = .center
+        field.bezelStyle = .roundedBezel
+        field.placeholderString = "Etiqueta"
+        field.focusRingType = .none
+        field.delegate = self
+        labelField = field
+        return field
+    }
+
+    func layoutLabelField() {
+        guard let id = labelArrow, let field = labelField, let arrow = model?.arrows[id], let curve = curve(for: arrow) else { return }
+        let mid = toView(curve.point(0.5))
+        field.frame = CGRect(x: mid.x - 90, y: mid.y - 12, width: 180, height: 24)
+    }
+
+    func endLabelEdit(commit: Bool) {
+        guard let id = labelArrow, let field = labelField else { return }
+        labelArrow = nil
+        let text = field.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
+        if window?.firstResponder === field.currentEditor() {
+            window?.makeFirstResponder(self)
+        }
+        field.removeFromSuperview()
+        if commit, model?.arrows[id]?.label ?? "" != text {
+            perform(.setLabel(id: id, label: text.isEmpty ? nil : text))
+        }
+        needsDisplay = true
+    }
+
+    func controlTextDidEndEditing(_ notification: Notification) {
+        if notification.object as? NSTextField === labelField, labelArrow != nil {
+            endLabelEdit(commit: true)
+        }
+    }
+
+    func control(_ control: NSControl, textView: NSTextView, doCommandBy commandSelector: Selector) -> Bool {
+        guard control === labelField, commandSelector == #selector(NSResponder.cancelOperation(_:)) else { return false }
+        endLabelEdit(commit: false)
+        return true
+    }
+}

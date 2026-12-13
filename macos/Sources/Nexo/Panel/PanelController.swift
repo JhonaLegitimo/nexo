@@ -1,0 +1,436 @@
+import AppKit
+
+/// Muestra, oculta y libera el panel; abre tableros y reparte los atajos.
+final class PanelController: NSObject, NSWindowDelegate {
+    let bridge: CoreBridge
+    private(set) var panel: FloatingPanel?
+    private var root: RootView?
+    private var releaseTimer: Timer?
+    private(set) var currentBoard: String?
+    var openSettings: (() -> Void)?
+
+    /// Tras 10 minutos oculto, el panel se libera para gastar menos memoria.
+    private static let releaseDelay: TimeInterval = 600
+
+    var canvas: CanvasView? { root?.canvas }
+    var sidebar: SidebarView? { root?.sidebar }
+
+    init(bridge: CoreBridge) {
+        self.bridge = bridge
+        super.init()
+        bridge.onSaveIssues = { [weak self] reports in self?.handleSaveIssues(reports) }
+    }
+
+    // MARK: Mostrar y ocultar
+
+    func toggle() {
+        if let panel, panel.isVisible, panel.isKeyWindow {
+            hide()
+        } else {
+            show()
+        }
+    }
+
+    func show() {
+        releaseTimer?.invalidate()
+        releaseTimer = nil
+        let panel = ensurePanel()
+        let wasVisible = panel.isVisible
+        if !wasVisible {
+            position(panel)
+        }
+        panel.level = Prefs.shared.alwaysOnTop ? .floating : .normal
+        panel.orderFrontRegardless()
+        panel.makeKey()
+        if !wasVisible {
+            refreshFromDisk()
+            if let canvas, !(panel.firstResponder is NSText) {
+                panel.makeFirstResponder(canvas)
+            }
+        }
+    }
+
+    func hide() {
+        guard let panel, panel.isVisible else { return }
+        canvas?.endEditing()
+        saveViewport()
+        Prefs.shared.panelFrame = panel.frame
+        panel.orderOut(nil)
+        bridge.flushNow()
+        scheduleRelease()
+    }
+
+    func prepareForQuit() {
+        canvas?.endEditing()
+        saveViewport()
+        if let panel, panel.isVisible {
+            Prefs.shared.panelFrame = panel.frame
+        }
+        bridge.flushNow()
+    }
+
+    private func ensurePanel() -> FloatingPanel {
+        if let panel { return panel }
+        let panel = FloatingPanel(contentRect: NSRect(x: 0, y: 0, width: 920, height: 620))
+        panel.delegate = self
+        panel.onKeyEquivalent = { [weak self] event in self?.handleKeyEquivalent(event) ?? false }
+        panel.onClose = { [weak self] in self?.hide() }
+        let root = RootView(controller: self, bridge: bridge)
+        panel.contentView = root
+        self.panel = panel
+        self.root = root
+        root.setSidebarVisible(Prefs.shared.sidebarVisible)
+        root.topBar.setPinned(Prefs.shared.alwaysOnTop)
+        reloadBoards()
+        openInitialBoard()
+        return panel
+    }
+
+    /// En la pantalla donde está el ratón, con el tamaño que tenía.
+    private func position(_ panel: NSPanel) {
+        let mouse = NSEvent.mouseLocation
+        let screen = NSScreen.screens.first { $0.frame.contains(mouse) } ?? NSScreen.main ?? NSScreen.screens[0]
+        let visible = screen.visibleFrame
+        var frame = Prefs.shared.panelFrame ?? NSRect(x: 0, y: 0, width: 920, height: 620)
+        frame.size.width = min(max(frame.width, 520), visible.width)
+        frame.size.height = min(max(frame.height, 360), visible.height)
+        if !visible.contains(frame) {
+            frame.origin.x = visible.midX - frame.width / 2
+            frame.origin.y = visible.midY - frame.height / 2 + visible.height * 0.05
+            frame.origin.y = min(frame.origin.y, visible.maxY - frame.height)
+        }
+        panel.setFrame(frame, display: false)
+    }
+
+    private func scheduleRelease() {
+        releaseTimer?.invalidate()
+        releaseTimer = Timer.scheduledTimer(withTimeInterval: PanelController.releaseDelay, repeats: false) { [weak self] _ in
+            self?.releasePanel()
+        }
+    }
+
+    private func releasePanel() {
+        guard let panel, !panel.isVisible else { return }
+        if let board = currentBoard {
+            _ = bridge.core.closeBoard(board: board)
+        }
+        root?.canvas.unload()
+        panel.contentView = nil
+        // Solo con orderOut AppKit conserva la ventana y sus búferes de dibujo;
+        // close() la retira de verdad (isReleasedWhenClosed es false).
+        panel.close()
+        self.panel = nil
+        root = nil
+    }
+
+    func windowDidResize(_ notification: Notification) {
+        if let panel, panel.isVisible {
+            Prefs.shared.panelFrame = panel.frame
+        }
+    }
+
+    func windowDidMove(_ notification: Notification) {
+        if let panel, panel.isVisible {
+            Prefs.shared.panelFrame = panel.frame
+        }
+    }
+
+    // MARK: Tableros
+
+    func reloadBoards() {
+        do {
+            sidebar?.setBoards(try bridge.core.listBoards())
+        } catch {
+            showBanner(error.nexoMessage)
+        }
+    }
+
+    private func openInitialBoard() {
+        var boards = (try? bridge.core.listBoards()) ?? []
+        if boards.isEmpty, let inbox = try? bridge.core.createBoard(title: "Bandeja") {
+            boards = [inbox]
+            reloadBoards()
+        }
+        let preferred = [currentBoard, Prefs.shared.lastBoard].compactMap { $0 }
+        let target = preferred.first { id in boards.contains { $0.id == id } } ?? boards.first?.id
+        currentBoard = nil
+        if let target {
+            open(board: target)
+        }
+    }
+
+    func open(board id: String, focusCard: String? = nil) {
+        guard let canvas else { return }
+        let switching = id != currentBoard || canvas.model?.id != id
+        if switching {
+            canvas.endEditing()
+            saveViewport()
+            bridge.flushNow()
+        }
+        do {
+            let snapshot = try bridge.core.openBoard(board: id)
+            if switching {
+                canvas.load(snapshot, viewport: Prefs.shared.viewport(for: id))
+            }
+            currentBoard = id
+            Prefs.shared.lastBoard = id
+            root?.topBar.title = snapshot.info.title
+            panel?.title = "Nexo — \(snapshot.info.title)"
+            sidebar?.currentBoard = id
+            if let focusCard {
+                canvas.focus(card: focusCard)
+            }
+        } catch {
+            showBanner(error.nexoMessage)
+            reloadBoards()
+        }
+    }
+
+    func createBoard() {
+        do {
+            let info = try bridge.core.createBoard(title: "Tablero nuevo")
+            sidebar?.clearSearch()
+            reloadBoards()
+            open(board: info.id)
+            if !(root?.sidebarVisible ?? true) {
+                toggleSidebar()
+            }
+            sidebar?.beginRename(info.id)
+        } catch {
+            showBanner(error.nexoMessage)
+        }
+    }
+
+    func renameBoard(_ id: String, to title: String) {
+        let clean = title.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !clean.isEmpty, clean != id else {
+            reloadBoards()
+            return
+        }
+        if id == currentBoard {
+            canvas?.endEditing()
+        }
+        do {
+            let info = try bridge.core.renameBoard(board: id, title: clean)
+            Prefs.shared.moveViewport(from: id, to: info.id)
+            if id == currentBoard {
+                currentBoard = info.id
+                Prefs.shared.lastBoard = info.id
+                canvas?.renameModel(to: info.id, title: info.title)
+                root?.topBar.title = info.title
+                panel?.title = "Nexo — \(info.title)"
+            }
+            reloadBoards()
+            sidebar?.currentBoard = currentBoard
+        } catch {
+            showBanner(error.nexoMessage)
+            reloadBoards()
+        }
+    }
+
+    /// Va a `.papelera/` dentro de la carpeta de notas: se puede recuperar.
+    func trashBoard(_ id: String) {
+        if id == currentBoard {
+            canvas?.endEditing()
+            bridge.flushNow()
+        }
+        do {
+            try bridge.core.trashBoard(board: id)
+            Prefs.shared.moveViewport(from: id, to: "")
+            if id == currentBoard {
+                currentBoard = nil
+                canvas?.unload()
+                openInitialBoard()
+            }
+            reloadBoards()
+            sidebar?.currentBoard = currentBoard
+            let trash = URL(fileURLWithPath: bridge.dataDir).appendingPathComponent(".papelera")
+            showBanner("«\(id)» se movió a la papelera de Nexo.", actionTitle: "Mostrar") {
+                NSWorkspace.shared.open(trash)
+            }
+        } catch {
+            showBanner(error.nexoMessage)
+        }
+    }
+
+    func revealInFinder(_ id: String) {
+        NSWorkspace.shared.activateFileViewerSelecting([bridge.fileURL(of: id)])
+    }
+
+    /// Si el archivo cambió fuera de Nexo (p. ej. en Obsidian), se vuelve a leer.
+    private func refreshFromDisk() {
+        reloadBoards()
+        guard let id = currentBoard, let canvas else { return }
+        do {
+            if let snapshot = try bridge.core.refreshFromDisk(board: id) {
+                canvas.reload(snapshot)
+            }
+        } catch {
+            showBanner(error.nexoMessage)
+        }
+    }
+
+    private func handleSaveIssues(_ reports: [SaveReport]) {
+        for report in reports {
+            if let copy = report.conflictCopy {
+                showBanner("«\(report.board)» cambió fuera de Nexo. Tus cambios quedaron en «\(copy)».",
+                           actionTitle: "Abrir copia") { [weak self] in
+                    self?.open(board: copy)
+                }
+                if report.board == currentBoard, let snapshot = try? bridge.core.openBoard(board: report.board) {
+                    canvas?.reload(snapshot)
+                }
+            } else if let error = report.error {
+                showBanner("No se pudo guardar «\(report.board)»: \(error)")
+            }
+        }
+        reloadBoards()
+    }
+
+    func switchFolder(to path: String) throws {
+        canvas?.endEditing()
+        saveViewport()
+        try bridge.switchFolder(to: path)
+        Prefs.shared.dataDir = path
+        currentBoard = nil
+        Prefs.shared.lastBoard = nil
+        if panel != nil {
+            canvas?.unload()
+            reloadBoards()
+            openInitialBoard()
+        }
+    }
+
+    private func saveViewport() {
+        guard let id = currentBoard, let canvas, canvas.model?.id == id else { return }
+        Prefs.shared.setViewport(canvas.origin, canvas.scale, for: id)
+    }
+
+    // MARK: Interfaz
+
+    func showBanner(_ text: String, actionTitle: String? = nil, action: (() -> Void)? = nil) {
+        root?.banner.show(text, actionTitle: actionTitle, action: action)
+    }
+
+    func toggleSidebar() {
+        guard let root else { return }
+        let visible = !root.sidebarVisible
+        Prefs.shared.sidebarVisible = visible
+        root.setSidebarVisible(visible)
+        if !visible, panel?.firstResponder is NSText, canvas?.session == nil {
+            panel?.makeFirstResponder(canvas)
+        }
+    }
+
+    func toggleAlwaysOnTop() {
+        setAlwaysOnTop(!Prefs.shared.alwaysOnTop)
+    }
+
+    func setAlwaysOnTop(_ on: Bool) {
+        Prefs.shared.alwaysOnTop = on
+        panel?.level = on ? .floating : .normal
+        root?.topBar.setPinned(on)
+    }
+
+    func focusSearch() {
+        guard let root else { return }
+        if !root.sidebarVisible {
+            toggleSidebar()
+        }
+        canvas?.endEditing()
+        root.sidebar.focusSearch()
+    }
+
+    func focusCanvas() {
+        if let canvas {
+            panel?.makeFirstResponder(canvas)
+        }
+    }
+
+    func moreMenu() -> NSMenu {
+        let menu = NSMenu()
+        menu.addItem(ActionItem("Nuevo tablero", key: "n", modifiers: [.command, .shift]) { [weak self] in self?.createBoard() })
+        menu.addItem(ActionItem("Ordenar tarjetas", key: "o", modifiers: [.command, .shift]) { [weak self] in self?.canvas?.arrange() })
+        menu.addItem(ActionItem("Pegar como lista", key: "v") { [weak self] in self?.canvas?.pasteList() })
+        menu.addItem(.separator())
+        menu.addItem(ActionItem("Ver todo el tablero", key: "1") { [weak self] in self?.canvas?.zoomToFit() })
+        menu.addItem(ActionItem("Tamaño real", key: "0") { [weak self] in self?.canvas?.zoomTo(1) })
+        menu.addItem(.separator())
+        menu.addItem(ActionItem("Atajos de teclado") { [weak self] in self?.showShortcutsHelp() })
+        menu.addItem(ActionItem("Abrir carpeta de notas", modifiers: []) { [weak self] in
+            guard let self else { return }
+            NSWorkspace.shared.open(URL(fileURLWithPath: self.bridge.dataDir))
+        })
+        menu.addItem(ActionItem("Ajustes…", key: ",") { [weak self] in self?.openSettings?() })
+        menu.addItem(.separator())
+        menu.addItem(ActionItem("Salir de Nexo", modifiers: []) { NSApp.terminate(nil) })
+        return menu
+    }
+
+    func showShortcutsHelp() {
+        let text = """
+        Doble clic en vacío: nueva idea  ·  ↩ o doble clic: editar
+        Tab: idea conectada  ·  ⇧Tab: idea hermana  ·  Esc: terminar
+        Arrastra un punto del borde hasta otra tarjeta para unirlas
+        ⌘V: pegar lista (la sangría se vuelve flecha)  ·  ⇧⌘O: ordenar
+        ⌘N: nueva idea  ·  ⇧⌘N: nuevo tablero  ·  ⌘D: duplicar  ·  ⌘F: buscar
+        Flechas: moverse entre tarjetas  ·  ⌥ + flechas: mover la tarjeta
+        Pellizco o ⌘ + rueda: zoom  ·  ⌘1: ver todo  ·  Espacio + arrastrar: desplazar
+        """
+        root?.banner.show(text, seconds: 30)
+    }
+
+    // MARK: Atajos con ⌘ (el panel no activa la app, así que se atienden aquí)
+
+    private func handleKeyEquivalent(_ event: NSEvent) -> Bool {
+        guard event.type == .keyDown else { return false }
+        let flags = event.modifierFlags.intersection([.command, .shift, .option, .control])
+        let key = (event.charactersIgnoringModifiers ?? "").lowercased()
+        if flags == [.command, .control], key == "s" {
+            toggleSidebar()
+            return true
+        }
+        guard flags == .command || flags == [.command, .shift] else { return false }
+        let shift = flags.contains(.shift)
+        switch key {
+        case "n":
+            if shift { createBoard() } else { canvas?.newCardAtCenter() }
+        case "f":
+            focusSearch()
+        case "d" where !shift:
+            canvas?.duplicateSelection()
+        case "o" where shift:
+            canvas?.arrange()
+        case "=", "+":
+            canvas?.zoomStep(in: true)
+        case "-":
+            canvas?.zoomStep(in: false)
+        case "0":
+            canvas?.zoomTo(1)
+        case "1":
+            canvas?.zoomToFit()
+        case "w", "q", "h":
+            hide()
+        case ",":
+            openSettings?()
+        case "x" where !shift:
+            return send(#selector(NSText.cut(_:)))
+        case "c" where !shift:
+            return send(#selector(NSText.copy(_:)))
+        case "v" where !shift:
+            return send(#selector(NSText.paste(_:)))
+        case "a" where !shift:
+            return send(#selector(NSText.selectAll(_:)))
+        case "z":
+            return send(shift ? #selector(CanvasView.redo(_:)) : #selector(CanvasView.undo(_:)))
+        default:
+            return false
+        }
+        return true
+    }
+
+    private func send(_ action: Selector) -> Bool {
+        guard let responder = panel?.firstResponder else { return false }
+        return responder.tryToPerform(action, with: nil)
+    }
+}

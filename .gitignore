@@ -1,0 +1,8 @@
+/target
+/build
+/macos/.build
+/macos/.rust-lib
+/macos/Sources/nexo_coreFFI/*.h
+/macos/Sources/nexo_coreFFI/module.modulemap
+/macos/Sources/Nexo/Generated/
+.DS_Store
