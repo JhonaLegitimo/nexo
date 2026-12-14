@@ -20,8 +20,14 @@ cmp -s target/uniffi/nexo_core.swift macos/Sources/Nexo/Generated/nexo_core.swif
 cp target/release/libnexo_core.a macos/.rust-lib/libnexo_core.a
 
 echo "▸ App Swift…"
-swift build -c release --package-path macos
-BIN="$(swift build -c release --package-path macos --show-bin-path)/Nexo"
+# Al enlazar, SwiftPM no detecta la versión del SDK y marca la app como hecha con el
+# de macOS 14: AppKit la dibuja entonces en modo compatible, sin los controles de
+# cristal (Liquid Glass) de macOS 26. Se le pasa la versión de verdad.
+SWIFT_FLAGS=(-c release --package-path macos
+    -Xlinker -platform_version -Xlinker macos
+    -Xlinker "$MACOSX_DEPLOYMENT_TARGET" -Xlinker "$(xcrun --show-sdk-version)")
+swift build "${SWIFT_FLAGS[@]}"
+BIN="$(swift build "${SWIFT_FLAGS[@]}" --show-bin-path)/Nexo"
 
 echo "▸ Icono…"
 mkdir -p build

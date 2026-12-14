@@ -1,10 +1,13 @@
 import AppKit
 
-/// Contenido del panel: barra lateral, barra superior, lienzo y avisos.
+/// Contenido del panel: fondo, barra lateral, barra superior, lienzo y avisos.
 final class RootView: NSView {
     static let sidebarWidth: CGFloat = 220
-    static let barHeight: CGFloat = 38
+    /// Lo mismo que la barra de herramientas «unified» de la ventana: así los
+    /// botones de Nexo quedan a la altura de los de cerrar, minimizar y ampliar.
+    static let barHeight: CGFloat = 52
 
+    let backdrop = BackdropView()
     let topBar: TopBar
     let sidebar: SidebarView
     let canvas: CanvasView
@@ -17,6 +20,7 @@ final class RootView: NSView {
         canvas = CanvasView(bridge: bridge)
         super.init(frame: NSRect(x: 0, y: 0, width: 920, height: 620))
         canvas.controller = controller
+        addSubview(backdrop)
         addSubview(canvas)
         addSubview(sidebar)
         addSubview(topBar)
@@ -34,6 +38,7 @@ final class RootView: NSView {
         sidebarVisible = visible
         sidebar.isHidden = !visible
         topBar.sidebarShown = visible
+        canvas.fadesLeadingEdge = visible
         needsLayout = true
     }
 
@@ -41,7 +46,10 @@ final class RootView: NSView {
         super.layout()
         let b = bounds
         let side = sidebarVisible ? RootView.sidebarWidth : 0
+        backdrop.frame = b
         sidebar.frame = NSRect(x: 0, y: 0, width: RootView.sidebarWidth, height: b.height)
+        // El verde del fondo va solo detrás del cristal de la barra lateral.
+        backdrop.sidebarRect = sidebarVisible ? sidebar.glassRect.map { sidebar.convert($0, to: backdrop) } : nil
         topBar.frame = NSRect(x: side, y: 0, width: b.width - side, height: RootView.barHeight)
         canvas.frame = NSRect(x: side, y: RootView.barHeight, width: b.width - side,
                               height: max(0, b.height - RootView.barHeight))
@@ -49,7 +57,8 @@ final class RootView: NSView {
     }
 }
 
-/// Barra superior: lateral, título, Ordenar, nueva idea, fijar y más opciones.
+/// Barra superior, transparente sobre el fondo: lateral, título, Ordenar,
+/// nueva idea, fijar y más opciones, en botones de cristal.
 final class TopBar: NSView {
     private weak var controller: PanelController?
     private let sidebarButton = NSButton()
@@ -58,6 +67,9 @@ final class TopBar: NSView {
     private let addButton = NSButton()
     private let pinButton = NSButton()
     private let moreButton = NSButton()
+
+    /// Alto de los botones redondos (y de la cápsula «Ordenar»).
+    private static let buttonSize: CGFloat = 34
 
     var sidebarShown = true {
         didSet { needsLayout = true }
@@ -76,13 +88,18 @@ final class TopBar: NSView {
                   action: #selector(toggleSidebar))
         configure(addButton, symbol: "plus", tip: "Nueva idea (⌘N)", action: #selector(addCard))
         configure(pinButton, symbol: "pin", tip: "Mantener encima de las demás ventanas", action: #selector(togglePin))
-        configure(moreButton, symbol: "ellipsis.circle", tip: "Más opciones", action: #selector(showMore))
+        configure(moreButton, symbol: "ellipsis", tip: "Más opciones", action: #selector(showMore))
         configure(arrangeButton, symbol: "arrow.triangle.branch", tip: "Ordenar las tarjetas siguiendo las flechas (⇧⌘O)",
                   action: #selector(arrange))
         arrangeButton.title = "Ordenar"
         arrangeButton.imagePosition = .imageLeading
-        arrangeButton.font = .systemFont(ofSize: 12, weight: .medium)
-        titleLabel.font = .systemFont(ofSize: 13, weight: .semibold)
+        arrangeButton.font = .systemFont(ofSize: 13, weight: .medium)
+        for button in [sidebarButton, arrangeButton, pinButton, moreButton] {
+            button.applyGlassStyle()
+        }
+        // «Nueva idea» es la acción principal: cristal teñido de verde.
+        addButton.applyGlassStyle(tint: Theme.green)
+        titleLabel.font = .systemFont(ofSize: 15, weight: .semibold)
         titleLabel.lineBreakMode = .byTruncatingTail
         titleLabel.textColor = .labelColor
         addSubview(titleLabel)
@@ -95,9 +112,13 @@ final class TopBar: NSView {
     override var isFlipped: Bool { true }
     override var mouseDownCanMoveWindow: Bool { true }
 
+    // Sin menú contextual: la barra de herramientas vacía de la ventana no debe ofrecer ocultarse.
+    override func rightMouseDown(with event: NSEvent) {}
+
     private func configure(_ button: NSButton, symbol name: String, tip: String, action: Selector) {
-        button.image = symbol(name, tip, size: 14)
+        button.image = symbol(name, tip, size: 15, weight: .medium)
         button.imagePosition = .imageOnly
+        // Antes de macOS 26 (sin cristal): el borde aparece al pasar el ratón.
         button.bezelStyle = .recessed
         button.showsBorderOnlyWhileMouseInside = true
         button.setButtonType(.momentaryPushIn)
@@ -108,38 +129,44 @@ final class TopBar: NSView {
     }
 
     func setPinned(_ pinned: Bool) {
-        pinButton.image = symbol(pinned ? "pin.fill" : "pin", "Mantener encima", size: 14)
+        pinButton.image = symbol(pinned ? "pin.fill" : "pin", "Mantener encima", size: 15, weight: .medium)
         pinButton.contentTintColor = pinned ? .controlAccentColor : nil
+    }
+
+    /// Sin barra lateral, el primer botón va después de los de la ventana.
+    private var leadingInset: CGFloat {
+        guard !sidebarShown else { return 10 }
+        if let zoom = window?.standardWindowButton(.zoomButton), let host = zoom.superview {
+            let frame = convert(host.convert(zoom.frame, to: nil), from: nil)
+            return frame.maxX + 14
+        }
+        return 92
     }
 
     override func layout() {
         super.layout()
         let h = bounds.height
-        let size: CGFloat = 28
+        let size = TopBar.buttonSize
         let y = (h - size) / 2
-        // Sin barra lateral hay que dejar sitio a los tres botones de la ventana.
-        var x: CGFloat = sidebarShown ? 10 : 80
+        var x = leadingInset
         sidebarButton.frame = NSRect(x: x, y: y, width: size, height: size)
-        x += size + 8
-        var right = bounds.width - 10
+        x += size + 10
+        var right = bounds.width - 12
         for button in [moreButton, pinButton, addButton] {
             right -= size
             button.frame = NSRect(x: right, y: y, width: size, height: size)
-            right -= 4
+            right -= 8
         }
-        let arrangeWidth = arrangeButton.fittingSize.width + 6
+        let arrangeWidth = ceil(arrangeButton.fittingSize.width) + 16
         right -= arrangeWidth
         arrangeButton.frame = NSRect(x: right, y: y, width: arrangeWidth, height: size)
         let labelHeight = titleLabel.fittingSize.height
-        titleLabel.frame = NSRect(x: x, y: (h - labelHeight) / 2, width: max(0, right - x - 8), height: labelHeight)
+        titleLabel.frame = NSRect(x: x, y: (h - labelHeight) / 2, width: max(0, right - x - 12), height: labelHeight)
     }
 
-    override func draw(_ dirtyRect: NSRect) {
-        // Desde macOS 14 el dirtyRect puede salirse de la vista: pintar solo bounds.
-        NSColor.windowBackgroundColor.setFill()
-        bounds.intersection(dirtyRect).fill()
-        NSColor.separatorColor.setFill()
-        NSRect(x: 0, y: bounds.height - 1, width: bounds.width, height: 1).fill()
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        needsLayout = true
     }
 
     @objc private func toggleSidebar() { controller?.toggleSidebar() }
@@ -154,8 +181,11 @@ final class TopBar: NSView {
     }
 }
 
-/// Aviso discreto en la parte de abajo del lienzo.
+/// Aviso discreto en la parte de abajo del lienzo, sobre un panel de cristal.
 final class BannerView: NSView {
+    private let content = FlippedView()
+    /// El cristal (macOS 26 o posterior). Sin él, el fondo se pinta en `draw`.
+    private var glass: NSView?
     private let label = NSTextField(wrappingLabelWithString: "")
     private let actionButton = NSButton(title: "", target: nil, action: nil)
     private let closeButton = NSButton()
@@ -165,21 +195,37 @@ final class BannerView: NSView {
 
     init() {
         super.init(frame: .zero)
+        if #available(macOS 26.0, *) {
+            let glass = NSGlassEffectView()
+            glass.cornerRadius = 16
+            glass.contentView = content
+            addSubview(glass)
+            self.glass = glass
+        } else {
+            addSubview(content)
+        }
         label.font = .systemFont(ofSize: 12)
         label.textColor = .labelColor
         label.maximumNumberOfLines = 3
-        addSubview(label)
+        content.addSubview(label)
         actionButton.bezelStyle = .rounded
         actionButton.controlSize = .small
-        actionButton.font = .systemFont(ofSize: 11)
+        actionButton.font = .systemFont(ofSize: 11, weight: .medium)
         actionButton.target = self
         actionButton.action = #selector(runAction)
-        addSubview(actionButton)
+        actionButton.applyGlassStyle()
+        content.addSubview(actionButton)
         closeButton.image = symbol("xmark", "Cerrar aviso", size: 9, weight: .bold)
-        closeButton.isBordered = false
+        closeButton.imagePosition = .imageOnly
+        closeButton.controlSize = .small
         closeButton.target = self
         closeButton.action = #selector(dismiss)
-        addSubview(closeButton)
+        if glass != nil {
+            closeButton.applyGlassStyle()
+        } else {
+            closeButton.isBordered = false
+        }
+        content.addSubview(closeButton)
     }
 
     required init?(coder: NSCoder) {
@@ -219,25 +265,29 @@ final class BannerView: NSView {
     func place(in area: CGRect) {
         self.area = area
         guard !isHidden, area.width > 40 else { return }
-        let width = min(520, area.width - 32)
-        let buttonWidth = actionButton.isHidden ? 0 : actionButton.fittingSize.width + 8
-        let labelWidth = width - 24 - 22 - buttonWidth
+        let width = min(540, area.width - 32)
+        let close: CGFloat = 22
+        let buttonWidth = actionButton.isHidden ? 0 : ceil(actionButton.fittingSize.width) + 14
+        let labelWidth = width - 16 - close - 12 - buttonWidth
         label.preferredMaxLayoutWidth = labelWidth
         let fitted = label.sizeThatFits(NSSize(width: labelWidth, height: 1000)).height
         let labelHeight = min(max(16, fitted), max(16, area.height - 50))
-        let height = max(36, labelHeight + 18)
+        let height = max(44, labelHeight + 24)
         frame = NSRect(x: area.midX - width / 2, y: area.maxY - height - 16, width: width, height: height)
-        label.frame = NSRect(x: 12, y: (height - labelHeight) / 2, width: labelWidth, height: labelHeight)
+        glass?.frame = bounds
+        content.frame = glass?.bounds ?? bounds
+        label.frame = NSRect(x: 16, y: (height - labelHeight) / 2, width: labelWidth, height: labelHeight)
         if !actionButton.isHidden {
-            let size = actionButton.fittingSize
-            actionButton.frame = NSRect(x: 12 + labelWidth + 4, y: (height - size.height) / 2,
-                                        width: buttonWidth - 4, height: size.height)
+            let buttonHeight = max(24, actionButton.fittingSize.height)
+            actionButton.frame = NSRect(x: 16 + labelWidth + 6, y: (height - buttonHeight) / 2,
+                                        width: buttonWidth - 6, height: buttonHeight)
         }
-        closeButton.frame = NSRect(x: width - 26, y: (height - 18) / 2, width: 18, height: 18)
+        closeButton.frame = NSRect(x: width - close - 10, y: (height - close) / 2, width: close, height: close)
     }
 
     override func draw(_ dirtyRect: NSRect) {
-        let path = NSBezierPath(roundedRect: bounds.insetBy(dx: 0.5, dy: 0.5), xRadius: 10, yRadius: 10)
+        guard glass == nil else { return }
+        let path = NSBezierPath(roundedRect: bounds.insetBy(dx: 0.5, dy: 0.5), xRadius: 12, yRadius: 12)
         NSColor.windowBackgroundColor.setFill()
         path.fill()
         NSColor.separatorColor.setStroke()

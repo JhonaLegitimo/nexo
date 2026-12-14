@@ -6,7 +6,7 @@ enum CardStyle {
     static let padY: CGFloat = 10
     static let minHeight: CGFloat = 40
     static let defaultWidth: CGFloat = 260
-    static let cornerRadius: CGFloat = 8
+    static let cornerRadius: CGFloat = 10
     static let bodyFont = NSFont.systemFont(ofSize: 14)
     static let boldFont = NSFont.systemFont(ofSize: 14, weight: .semibold)
     static let markerWidth: CGFloat = 18
@@ -88,11 +88,11 @@ enum CardPalette {
     }
 }
 
-/// Colores del fondo del lienzo.
+/// Colores del lienzo. El fondo lo pinta la ventana (`Theme.canvas`).
 enum CanvasColors {
-    static func background(_ dark: Bool) -> NSColor {
-        dark ? NSColor(srgbRed: 0.106, green: 0.106, blue: 0.114, alpha: 1)
-            : NSColor(srgbRed: 0.965, green: 0.965, blue: 0.957, alpha: 1)
+    /// Relleno de las etiquetas de las flechas y de los puntos para unir tarjetas.
+    static func chip(_ dark: Bool) -> NSColor {
+        CardPalette.fill(nil, dark: dark)
     }
 
     static func dot(_ dark: Bool) -> NSColor {

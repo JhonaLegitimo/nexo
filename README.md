@@ -40,7 +40,8 @@ cargo test -p nexo-core
 
 Nexo no aparece en el Dock: así puede abrirse sobre una app a pantalla completa sin
 cambiarte de escritorio. Al usar el panel (clic o dos dedos encima) pasa a ser la app
-de delante, porque macOS solo manda el pellizco del trackpad a esa app.
+de delante, porque macOS solo manda el pellizco del trackpad a esa app. Si alguna vez
+el pellizco deja de responder, sal de Nexo (clic derecho en el icono › Salir) y ábrelo de nuevo.
 
 Para que la esquina no choque con la de macOS, quita «Nota rápida» en
 Ajustes del Sistema › Escritorio y Dock › Esquinas activas.

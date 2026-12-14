@@ -40,7 +40,10 @@ final class CanvasView: NSView {
     var animationTimer: Timer?
     var spaceDown = false
     var tracking: NSTrackingArea?
-    var fingerPinch = FingerPinch()
+    /// Con la barra lateral a la vista, el borde izquierdo también se desvanece.
+    var fadesLeadingEdge = false {
+        didSet { needsDisplay = true }
+    }
 
     var session: EditSession?
     var editorHost: EditorHost?
@@ -56,8 +59,6 @@ final class CanvasView: NSView {
         super.init(frame: .zero)
         // Las flechas y tarjetas no deben pintar sobre la barra lateral.
         clipsToBounds = true
-        // Los dedos del trackpad, para el pellizco cuando Nexo no está delante.
-        allowedTouchTypes = [.indirect]
     }
 
     required init?(coder: NSCoder) {
@@ -65,7 +66,8 @@ final class CanvasView: NSView {
     }
 
     override var isFlipped: Bool { true }
-    override var isOpaque: Bool { true }
+    // Transparente: debajo está el fondo de la ventana (BackdropView).
+    override var isOpaque: Bool { false }
     override var acceptsFirstResponder: Bool { true }
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
 
@@ -307,9 +309,8 @@ final class CanvasView: NSView {
         // Desde macOS 14 el dirtyRect puede ser mayor que la vista.
         let dirty = dirtyRect.intersection(bounds)
         guard !dirty.isEmpty else { return }
+        defer { fadeEdges(dirty) }
         let dark = isDarkMode
-        CanvasColors.background(dark).setFill()
-        dirty.fill()
         drawGrid(dirty, dark: dark)
         guard let model, let ctx = NSGraphicsContext.current?.cgContext else { return }
 
@@ -383,6 +384,32 @@ final class CanvasView: NSView {
         }
         CanvasColors.dot(dark).setFill()
         NSGraphicsContext.current?.cgContext.fill(rects)
+    }
+
+    private static let fadeGradient = CGGradient(
+        colorsSpace: CGColorSpace(name: CGColorSpace.genericGrayGamma2_2),
+        colors: [CGColor(gray: 0, alpha: 1), CGColor(gray: 0, alpha: 0)] as CFArray,
+        locations: [0, 1])
+
+    /// Las tarjetas y los puntos se desvanecen al llegar a la barra de arriba (y a
+    /// la barra lateral), como el contenido bajo las barras de macOS. Borra lo ya
+    /// pintado para que asome el fondo de la ventana.
+    private func fadeEdges(_ dirty: CGRect) {
+        guard let ctx = NSGraphicsContext.current?.cgContext, let gradient = CanvasView.fadeGradient else { return }
+        let band: CGFloat = 16
+        var edges = [(rect: CGRect(x: 0, y: 0, width: bounds.width, height: band),
+                      end: CGPoint(x: 0, y: band))]
+        if fadesLeadingEdge {
+            edges.append((rect: CGRect(x: 0, y: 0, width: band, height: bounds.height),
+                          end: CGPoint(x: band, y: 0)))
+        }
+        for edge in edges where edge.rect.intersects(dirty) {
+            ctx.saveGState()
+            ctx.clip(to: edge.rect)
+            ctx.setBlendMode(.destinationOut)
+            ctx.drawLinearGradient(gradient, start: .zero, end: edge.end, options: [])
+            ctx.restoreGState()
+        }
     }
 
     private func drawCard(_ card: Card, _ r: CGRect, dark: Bool) {
@@ -500,7 +527,7 @@ final class CanvasView: NSView {
     private func drawLabel(_ arrow: Arrow, visible: CGRect, dark: Bool) {
         guard labelArrow != arrow.id, let label = arrow.label, let r = labelRect(for: arrow), r.intersects(visible) else { return }
         let pill = NSBezierPath(roundedRect: r, xRadius: r.height / 2, yRadius: r.height / 2)
-        CanvasColors.background(dark).setFill()
+        CanvasColors.chip(dark).setFill()
         pill.fill()
         (selectedArrows.contains(arrow.id) ? NSColor.controlAccentColor : NSColor.separatorColor).setStroke()
         pill.lineWidth = 1
@@ -538,7 +565,7 @@ final class CanvasView: NSView {
         for side in [Side.top, .right, .bottom, .left] {
             let p = ArrowCurve.anchor(r, side)
             let dot = NSBezierPath(ovalIn: CGRect(x: p.x - radius, y: p.y - radius, width: radius * 2, height: radius * 2))
-            CanvasColors.background(dark).setFill()
+            CanvasColors.chip(dark).setFill()
             dot.fill()
             NSColor.controlAccentColor.setStroke()
             dot.lineWidth = 1.6 / scale

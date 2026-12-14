@@ -15,8 +15,11 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
     private let pinCheckbox = NSButton(checkboxWithTitle: "Mantener el panel encima de las demás ventanas", target: nil, action: nil)
 
     init(app: AppDelegate) {
-        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 600, height: 380),
-                              styleMask: [.titled, .closable], backing: .buffered, defer: false)
+        // El contenido llega hasta arriba, bajo la barra de título, para que el
+        // fondo de Nexo cubra toda la ventana.
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 600, height: 412),
+                              styleMask: [.titled, .closable, .fullSizeContentView], backing: .buffered, defer: false)
+        window.titlebarAppearsTransparent = true
         window.title = "Ajustes de Nexo"
         window.isReleasedWhenClosed = false
         window.level = .floating
@@ -40,6 +43,9 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
 
     private func build() {
         guard let content = window?.contentView else { return }
+        let backdrop = BackdropView(frame: content.bounds)
+        backdrop.autoresizingMask = [.width, .height]
+        content.addSubview(backdrop)
 
         recorder.onRecordingChange = { [weak self] recording in self?.app?.suspendHotKey(recording) }
         recorder.onChange = { [weak self] shortcut in self?.shortcutChanged(shortcut) }
@@ -115,8 +121,11 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
         stack.spacing = 18
         stack.translatesAutoresizingMaskIntoConstraints = false
         content.addSubview(stack)
+        for button in [resetShortcut, cornerSettingsButton, changeFolder, showFolder] {
+            button.applyGlassStyle()
+        }
         NSLayoutConstraint.activate([
-            stack.topAnchor.constraint(equalTo: content.topAnchor, constant: 24),
+            stack.topAnchor.constraint(equalTo: content.safeAreaLayoutGuide.topAnchor, constant: 20),
             stack.leadingAnchor.constraint(equalTo: content.leadingAnchor, constant: 24),
             stack.trailingAnchor.constraint(equalTo: content.trailingAnchor, constant: -24),
             stack.bottomAnchor.constraint(lessThanOrEqualTo: content.bottomAnchor, constant: -20),
@@ -267,6 +276,7 @@ final class ShortcutRecorder: NSButton {
     init() {
         super.init(frame: .zero)
         bezelStyle = .rounded
+        applyGlassStyle()
         title = shortcut.display
         target = self
         action = #selector(toggleRecording)

@@ -3,7 +3,11 @@ import AppKit
 /// Lista de tableros y búsqueda en todos ellos (sin acentos ni mayúsculas).
 final class SidebarView: NSView, NSTableViewDataSource, NSTableViewDelegate, NSSearchFieldDelegate, NSMenuDelegate {
     private weak var controller: PanelController?
-    private let effect = NSVisualEffectView()
+    /// Desde macOS 26 la lista flota en un panel de cristal (BackdropView pinta el verde detrás),
+    /// separado de los bordes de la ventana. Antes es la barra lateral de siempre.
+    private let background: NSView
+    private let floating: Bool
+    private let content = SidebarContent()
     private let search = NSSearchField()
     private let scroll = NSScrollView()
     private let table = NSTableView()
@@ -20,19 +24,34 @@ final class SidebarView: NSView, NSTableViewDataSource, NSTableViewDelegate, NSS
 
     private var searching: Bool { !query.isEmpty }
 
+    /// Margen del panel flotante con los bordes de la ventana.
+    static let margin: CGFloat = 8
+
     init(controller: PanelController) {
         self.controller = controller
+        if #available(macOS 26.0, *) {
+            let glass = NSGlassEffectView()
+            glass.cornerRadius = Theme.panelRadius
+            glass.contentView = content
+            background = glass
+            floating = true
+        } else {
+            let effect = NSVisualEffectView()
+            effect.material = .sidebar
+            effect.blendingMode = .behindWindow
+            effect.state = .active
+            effect.addSubview(content)
+            background = effect
+            floating = false
+        }
         super.init(frame: .zero)
-        effect.material = .sidebar
-        effect.blendingMode = .behindWindow
-        effect.state = .active
-        addSubview(effect)
+        addSubview(background)
 
         search.placeholderString = "Buscar en todo"
         search.delegate = self
         search.sendsSearchStringImmediately = true
         search.focusRingType = .none
-        addSubview(search)
+        content.addSubview(search)
 
         let column = NSTableColumn(identifier: NSUserInterfaceItemIdentifier("main"))
         column.resizingMask = .autoresizingMask
@@ -54,19 +73,23 @@ final class SidebarView: NSView, NSTableViewDataSource, NSTableViewDelegate, NSS
         scroll.drawsBackground = false
         scroll.hasVerticalScroller = true
         scroll.autohidesScrollers = true
-        addSubview(scroll)
+        content.addSubview(scroll)
 
         addButton.title = "Nuevo tablero"
-        addButton.image = symbol("plus", "Nuevo tablero", size: 12)
+        addButton.image = symbol("plus", "Nuevo tablero", size: 12, weight: .medium)
         addButton.imagePosition = .imageLeading
         addButton.bezelStyle = .recessed
         addButton.showsBorderOnlyWhileMouseInside = true
-        addButton.font = .systemFont(ofSize: 12)
-        addButton.contentTintColor = .secondaryLabelColor
+        addButton.font = .systemFont(ofSize: 12, weight: .medium)
         addButton.toolTip = "Nuevo tablero (⇧⌘N)"
         addButton.target = self
         addButton.action = #selector(addBoard)
-        addSubview(addButton)
+        if floating {
+            addButton.applyGlassStyle()
+        } else {
+            addButton.contentTintColor = .secondaryLabelColor
+        }
+        content.addSubview(addButton)
     }
 
     required init?(coder: NSCoder) {
@@ -74,16 +97,28 @@ final class SidebarView: NSView, NSTableViewDataSource, NSTableViewDelegate, NSS
     }
 
     override var isFlipped: Bool { true }
+    override var mouseDownCanMoveWindow: Bool { true }
+
+    /// El panel de cristal, en coordenadas de esta vista: flota con margen arriba,
+    /// abajo y a la izquierda; a su derecha empieza el lienzo. Nil sin cristal.
+    var glassRect: NSRect? {
+        guard floating else { return nil }
+        let m = SidebarView.margin
+        return NSRect(x: m, y: m, width: bounds.width - m, height: max(0, bounds.height - 2 * m))
+    }
 
     override func layout() {
         super.layout()
-        let b = bounds
-        effect.frame = b
+        background.frame = glassRect ?? bounds
+        content.frame = background.bounds
+        let c = content.bounds
         // Arriba queda sitio para los botones de la ventana.
-        search.frame = NSRect(x: 10, y: RootView.barHeight + 2, width: b.width - 20, height: 26)
-        let bottom: CGFloat = 36
-        scroll.frame = NSRect(x: 0, y: search.frame.maxY + 8, width: b.width, height: max(0, b.height - search.frame.maxY - 8 - bottom))
-        addButton.frame = NSRect(x: 8, y: b.height - bottom + 5, width: addButton.fittingSize.width + 8, height: 26)
+        search.frame = NSRect(x: 10, y: RootView.barHeight - background.frame.minY + 2, width: c.width - 20, height: 28)
+        let bottom: CGFloat = 46
+        scroll.frame = NSRect(x: 0, y: search.frame.maxY + 8, width: c.width,
+                              height: max(0, c.height - search.frame.maxY - 8 - bottom))
+        let addWidth = ceil(addButton.fittingSize.width) + (floating ? 16 : 8)
+        addButton.frame = NSRect(x: 10, y: c.height - bottom + 8, width: addWidth, height: 30)
         table.sizeLastColumnToFit()
     }
 
@@ -286,6 +321,12 @@ final class SidebarView: NSView, NSTableViewDataSource, NSTableViewDelegate, NSS
         menu.addItem(.separator())
         menu.addItem(ActionItem("Mover a la papelera", modifiers: []) { [weak self] in self?.controller?.trashBoard(id) })
     }
+}
+
+/// Contenido de la barra lateral. Arriba, junto a los botones de la ventana,
+/// arrastrar mueve la ventana, como en la barra de título.
+private final class SidebarContent: FlippedView {
+    override var mouseDownCanMoveWindow: Bool { true }
 }
 
 /// Celda de dos líneas: título y detalle.

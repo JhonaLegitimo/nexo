@@ -24,6 +24,14 @@ final class FloatingPanel: NSPanel {
         collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
         titleVisibility = .hidden
         titlebarAppearsTransparent = true
+        // Una barra de herramientas vacía, como las de macOS 26: los botones de la
+        // ventana bajan y quedan a la altura de la barra de Nexo (TopBar, que tiene
+        // los suyos y recibe los clics) y, con la barra lateral flotante, dentro de ella.
+        let toolbar = NSToolbar(identifier: "nexo.panel")
+        toolbar.allowsUserCustomization = false
+        self.toolbar = toolbar
+        toolbarStyle = .unified
+        titlebarSeparatorStyle = .none
         isMovableByWindowBackground = false
         isReleasedWhenClosed = false
         animationBehavior = .utilityWindow
