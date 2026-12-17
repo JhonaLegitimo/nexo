@@ -22,16 +22,27 @@ Requisitos: macOS 14 o posterior, Rust (`cargo`) y las Command Line Tools de App
 
 Después de cambiar el código, vuelve a correr `./scripts/build.sh` antes de `install.sh`.
 
-Pruebas del núcleo:
+Después de compilar, puedes comprobar el núcleo y los gestos de la esquina.
 
 ```bash
 cargo test -p nexo-core
+swift test --package-path macos
+```
+
+Si las Command Line Tools de Apple no encuentran `TestingMacros`, indica la
+carpeta de macros de la instalación activa de Swift al repetir la prueba.
+
+```bash
+plugins="$(dirname "$(xcrun --find swiftc)")/../lib/swift/host/plugins/testing"
+swift test --package-path macos -Xswiftc -plugin-path -Xswiftc "$plugins"
 ```
 
 ## Abrir Nexo
 
 - **⌃⌥N** desde cualquier app (se cambia en Ajustes).
-- **Esquina de abajo a la derecha**: deja el ratón ahí un instante. La esquina se elige en Ajustes.
+- **Esquina activa**. Mantén el puntero 1,5 segundos en la esquina elegida en Ajustes
+  (abajo a la derecha por defecto). Una miniatura indica el progreso. Retira el puntero
+  para cancelar. Para ocultar el panel, sal de la esquina y vuelve unos 150 ms.
 - **Icono en la barra de menús**: un clic muestra u oculta el panel; con clic derecho tienes Ajustes y Salir.
 - **Esc** (sin nada seleccionado) o el mismo atajo lo ocultan.
 - La ventana tiene los tres botones de siempre: cerrar (oculta el panel), minimizar
@@ -78,9 +89,26 @@ El menú ⋯ del panel tiene la lista completa de atajos.
 - Si editas un tablero en otra app (Obsidian) mientras Nexo tiene cambios sin guardar,
   tu versión se guarda aparte como «Título (conflicto fecha).canvas» y Nexo te avisa.
 
-## Memoria
+## Consumo de memoria y CPU
 
-Medido con `footprint` en esta Mac (macOS 27, Apple Silicon):
+Medición local del 17 de diciembre de 2026 con la app instalada en macOS 27 y
+Apple Silicon. Cada fila resume 25 segundos con el panel en el mismo estado.
+La memoria es la huella física del proceso (`phys_footprint`, MB decimales).
+La CPU corresponde al tiempo de usuario y de sistema respecto a un núcleo.
+
+| Estado | Memoria media | CPU media | Movimientos del ratón |
+| --- | ---: | ---: | ---: |
+| Panel abierto | 43,38 MB | 0,293 % | 719 |
+| Panel oculto tras liberar la ventana | 30,24 MB | 0,015 % | 0 |
+
+La ventana dejó de aparecer en la lista de ventanas del proceso un segundo después
+de ocultarla. La huella bajó a 27,87 MB al prolongar la observación. El consumo
+depende del tablero, la actividad del puntero y las cachés de macOS.
+
+<details>
+<summary>Mediciones anteriores al cambio de la esquina activa</summary>
+
+Mediciones históricas con `footprint` en macOS 27 y Apple Silicon.
 
 | | Memoria |
 | --- | --- |
@@ -89,8 +117,15 @@ Medido con `footprint` en esta Mac (macOS 27, Apple Silicon):
 | Nexo oculto más de 10 minutos | ~17 MB |
 | Notas recién abierta, en segundo plano | ~56–63 MB |
 
-Tras 10 minutos oculto, Nexo libera la ventana, la caché de búsqueda y los tableros
-consultados sin cambios ni historial. Al volver a abrirlo, reconstruye el panel.
+</details>
+
+Al ocultar el panel, Nexo guarda los cambios y detiene las animaciones. Después de
+un segundo libera la ventana, la caché de búsqueda y los tableros consultados sin
+cambios ni historial. Al volver conserva la posición, el zoom, la selección, la búsqueda
+y el historial de deshacer del tablero. Con el puntero quieto, la esquina espera
+el primer movimiento sin mantener un temporizador activo. Mientras el puntero se
+mueve, lo comprueba cada 160 ms en segundo plano y acelera al entrar en la esquina.
+El detector se suspende al apagar las pantallas o desactivarlo en Ajustes.
 
 ### Prueba de rendimiento del núcleo
 

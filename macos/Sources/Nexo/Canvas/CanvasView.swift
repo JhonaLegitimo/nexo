@@ -108,8 +108,23 @@ final class CanvasView: NSView {
         needsDisplay = true
     }
 
-    func unload() {
+    func finishInteraction() {
         endEditing()
+        endLabelEdit(commit: true)
+        flashTimer?.invalidate()
+        flashTimer = nil
+        flashCard = nil
+        animationTimer?.invalidate()
+        animationTimer = nil
+        animation = nil
+        drag = .none
+        hoverCard = nil
+        spaceDown = false
+        needsDisplay = true
+    }
+
+    func unload() {
+        finishInteraction()
         model = nil
         layouts.removeAll()
         labelSizes.removeAll()

@@ -19,6 +19,7 @@ let package = Package(
                 .linkedLibrary("nexo_core"),
             ]
         ),
+        .testTarget(name: "NexoTests", dependencies: ["Nexo"]),
     ],
     swiftLanguageModes: [.v5]
 )

@@ -18,7 +18,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         statusItem = StatusItemController(app: self)
         hotKey = HotKey { [weak self] in self?.panel.toggle() }
         applyShortcut(Prefs.shared.shortcut)
-        hotCorner = HotCorner(position: Prefs.shared.hotCorner) { [weak self] in self?.panel.toggle() }
+        hotCorner = HotCorner(position: Prefs.shared.hotCorner, panel: panel)
         if !Prefs.shared.launchedBefore {
             Prefs.shared.launchedBefore = true
             panel.show()

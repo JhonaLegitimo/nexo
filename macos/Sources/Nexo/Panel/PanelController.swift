@@ -9,8 +9,22 @@ final class PanelController: NSObject, NSWindowDelegate {
     private(set) var currentBoard: String?
     var openSettings: (() -> Void)?
 
-    /// Tras 10 minutos oculto, el panel se libera para gastar menos memoria.
-    private static let releaseDelay: TimeInterval = 600
+    // Un segundo de margen para alternar rápidamente sin reconstruir la ventana.
+    private static let releaseDelay: TimeInterval = 1
+    private struct PanelState {
+        let board: String?
+        let cards: Set<String>
+        let arrows: Set<String>
+        let anchor: String?
+        let query: String
+    }
+    private var savedState: PanelState?
+    private var pendingIssues: [SaveReport] = []
+
+    var isPresented: Bool {
+        guard let panel else { return false }
+        return panel.isVisible && !panel.isMiniaturized && !NSApp.isHidden
+    }
 
     var canvas: CanvasView? { root?.canvas }
     var sidebar: SidebarView? { root?.sidebar }
@@ -18,7 +32,14 @@ final class PanelController: NSObject, NSWindowDelegate {
     init(bridge: CoreBridge) {
         self.bridge = bridge
         super.init()
-        bridge.onSaveIssues = { [weak self] reports in self?.handleSaveIssues(reports) }
+        bridge.onSaveIssues = { [weak self] reports in
+            guard let self else { return }
+            if self.isPresented {
+                self.handleSaveIssues(reports)
+            } else {
+                self.pendingIssues.append(contentsOf: reports)
+            }
+        }
     }
 
     // MARK: Mostrar y ocultar
@@ -31,7 +52,7 @@ final class PanelController: NSObject, NSWindowDelegate {
         }
     }
 
-    func show() {
+    func show(on target: NSScreen? = nil) {
         releaseTimer?.invalidate()
         releaseTimer = nil
         if NSApp.isHidden {
@@ -45,7 +66,7 @@ final class PanelController: NSObject, NSWindowDelegate {
             panel.deminiaturize(nil)
         }
         if !wasVisible {
-            position(panel)
+            position(panel, on: target)
         }
         panel.level = Prefs.shared.alwaysOnTop ? .floating : .normal
         panel.orderFrontRegardless()
@@ -55,6 +76,11 @@ final class PanelController: NSObject, NSWindowDelegate {
             if alreadyLoaded {
                 refreshFromDisk()
             }
+            if !pendingIssues.isEmpty {
+                let reports = pendingIssues
+                pendingIssues.removeAll()
+                handleSaveIssues(reports)
+            }
             if let canvas, !(panel.firstResponder is NSText) {
                 panel.makeFirstResponder(canvas)
             }
@@ -63,7 +89,8 @@ final class PanelController: NSObject, NSWindowDelegate {
 
     func hide() {
         guard let panel, panel.isVisible else { return }
-        canvas?.endEditing()
+        canvas?.finishInteraction()
+        panel.makeFirstResponder(nil)
         saveViewport()
         Prefs.shared.panelFrame = panel.frame
         panel.orderOut(nil)
@@ -77,7 +104,7 @@ final class PanelController: NSObject, NSWindowDelegate {
     }
 
     func prepareForQuit() {
-        canvas?.endEditing()
+        canvas?.finishInteraction()
         saveViewport()
         if let panel, panel.isVisible {
             Prefs.shared.panelFrame = panel.frame
@@ -100,13 +127,20 @@ final class PanelController: NSObject, NSWindowDelegate {
         root.setSidebarVisible(Prefs.shared.sidebarVisible)
         root.topBar.setPinned(Prefs.shared.alwaysOnTop)
         openInitialBoard()
+        if let state = savedState, state.board == currentBoard, let model = root.canvas.model {
+            root.canvas.selectedCards = state.cards.filter { model.cards[$0] != nil }
+            root.canvas.selectedArrows = state.arrows.filter { model.arrows[$0] != nil }
+            root.canvas.anchorCard = state.anchor.flatMap { model.cards[$0] != nil ? $0 : nil }
+            root.sidebar.restoreSearch(state.query)
+        }
+        savedState = nil
         return panel
     }
 
     /// En la pantalla donde está el ratón, con el tamaño que tenía.
-    private func position(_ panel: NSPanel) {
+    private func position(_ panel: NSPanel, on target: NSScreen?) {
         let mouse = NSEvent.mouseLocation
-        let screen = NSScreen.screens.first { $0.frame.contains(mouse) } ?? NSScreen.main ?? NSScreen.screens[0]
+        let screen = target ?? NSScreen.screens.first { $0.frame.contains(mouse) } ?? NSScreen.main ?? NSScreen.screens[0]
         let visible = screen.visibleFrame
         var frame = Prefs.shared.panelFrame ?? NSRect(x: 0, y: 0, width: 920, height: 620)
         frame.size.width = min(max(frame.width, 520), visible.width)
@@ -127,18 +161,22 @@ final class PanelController: NSObject, NSWindowDelegate {
     }
 
     private func releasePanel() {
-        guard let panel, !panel.isVisible else { return }
-        if let board = currentBoard {
-            _ = bridge.core.closeBoard(board: board)
-        }
+        releaseTimer = nil
+        guard let panel, !panel.isVisible, !panel.isMiniaturized, let root else { return }
+        let canvas = root.canvas
+        savedState = PanelState(board: currentBoard, cards: canvas.selectedCards, arrows: canvas.selectedArrows,
+                                anchor: canvas.anchorCard, query: root.sidebar.query)
+        canvas.unload()
+        // Conserva el historial de deshacer y cualquier cambio pendiente en Rust.
         bridge.core.trimMemory()
-        root?.canvas.unload()
+        root.banner.dismiss()
+        panel.delegate = nil
         panel.contentView = nil
         // Solo con orderOut AppKit conserva la ventana y sus búferes de dibujo;
         // close() la retira de verdad (isReleasedWhenClosed es false).
         panel.close()
         self.panel = nil
-        root = nil
+        self.root = nil
     }
 
     func windowDidResize(_ notification: Notification) {
@@ -191,7 +229,8 @@ final class PanelController: NSObject, NSWindowDelegate {
         saveViewport()
         bridge.flushNow()
         do {
-            let snapshot = try bridge.core.openBoard(board: id)
+            // Un tablero con historial puede seguir en memoria tras liberar la vista.
+            let snapshot = try bridge.core.refreshFromDisk(board: id) ?? bridge.core.openBoard(board: id)
             canvas.load(snapshot, viewport: Prefs.shared.viewport(for: id))
             currentBoard = id
             Prefs.shared.lastBoard = id
@@ -314,6 +353,8 @@ final class PanelController: NSObject, NSWindowDelegate {
         saveViewport()
         try bridge.switchFolder(to: path)
         Prefs.shared.dataDir = path
+        savedState = nil
+        pendingIssues.removeAll()
         currentBoard = nil
         Prefs.shared.lastBoard = nil
         if panel != nil {

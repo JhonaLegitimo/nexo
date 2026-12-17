@@ -157,13 +157,13 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
     private func updateCornerNote() {
         let position = Prefs.shared.hotCorner
         if position == .none {
-            cornerNote.stringValue = "Lleva el puntero a una esquina de la pantalla para abrir o cerrar Nexo."
+            cornerNote.stringValue = "Elige una esquina para abrir Nexo al mantener el puntero allí 1,5 segundos."
             cornerSettingsButton.isHidden = true
         } else if let action = position.systemAction {
             cornerNote.stringValue = "⚠︎ macOS también usa esa esquina para «\(action)». Quítala en Ajustes del Sistema › Escritorio y Dock › Esquinas activas para que no se abran las dos cosas."
             cornerSettingsButton.isHidden = false
         } else {
-            cornerNote.stringValue = "Lleva el puntero a esa esquina y espera un instante para abrir o cerrar Nexo."
+            cornerNote.stringValue = "Mantén el puntero 1,5 segundos para abrir Nexo. Retíralo para cancelar. Para ocultarlo, vuelve brevemente a la esquina."
             cornerSettingsButton.isHidden = true
         }
     }

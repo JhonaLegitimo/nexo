@@ -14,7 +14,7 @@ final class SidebarView: NSView, NSTableViewDataSource, NSTableViewDelegate, NSS
     private let addButton = NSButton()
     private var boards: [BoardInfo] = []
     private var hits: [SearchHit] = []
-    private var query = ""
+    private(set) var query = ""
     private var suppressSelection = false
     private var renaming: String?
 
@@ -215,6 +215,13 @@ final class SidebarView: NSView, NSTableViewDataSource, NSTableViewDelegate, NSS
     func focusSearch() {
         window?.makeFirstResponder(search)
         search.currentEditor()?.selectAll(nil)
+    }
+
+    func restoreSearch(_ text: String) {
+        guard !text.isEmpty else { return }
+        search.stringValue = text
+        query = text
+        runSearch()
     }
 
     func clearSearch() {
