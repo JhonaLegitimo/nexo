@@ -10,7 +10,7 @@ extension CanvasView {
         var group: String?
         for id in model.order.reversed() {
             guard let card = model.cards[id] else { continue }
-            let r = displayRect(id)
+            let r = displayRect(card)
             if card.kind == "group" {
                 // Un grupo solo se toma por su franja de título.
                 if group == nil, CGRect(x: r.minX, y: r.minY, width: r.width, height: min(r.height, 34)).contains(w) {
@@ -102,17 +102,22 @@ extension CanvasView {
         if session == nil, case .none = drag, let id = cardHit(w, margin: 10 / scale), model?.cards[id]?.kind != "group" {
             hover = id
         }
-        if hover != hoverCard {
-            hoverCard = hover
-            needsDisplay = true
+        setHover(hover)
+    }
+
+    private func setHover(_ id: String?) {
+        guard hoverCard != id else { return }
+        for key in [hoverCard, id].compactMap({ $0 }) {
+            let rect = displayRect(key)
+            if !rect.isNull {
+                setNeedsDisplay(viewRect(rect).insetBy(dx: -8, dy: -8))
+            }
         }
+        hoverCard = id
     }
 
     override func mouseExited(with event: NSEvent) {
-        if hoverCard != nil {
-            hoverCard = nil
-            needsDisplay = true
-        }
+        setHover(nil)
     }
 
     func updateCursor(_ v: CGPoint, _ w: CGPoint) {
@@ -219,7 +224,7 @@ extension CanvasView {
             var picked = base
             if let model {
                 for (id, card) in model.cards where card.kind != "group" {
-                    if displayRect(id).intersects(rect) {
+                    if displayRect(card).intersects(rect) {
                         picked.insert(id)
                     }
                 }
@@ -241,7 +246,10 @@ extension CanvasView {
             let width = max(80, (original.width + w.x - start.x).rounded())
             var height = original.height
             if card.kind == "text" {
-                height = CardLayout(text: card.text, cardWidth: width, kind: card.kind).fitHeight
+                guard width != card.width else { return }
+                let layout = CardLayout(text: card.text, cardWidth: width, kind: card.kind)
+                layouts[id] = layout
+                height = layout.fitHeight
             } else {
                 height = max(40, (original.height + w.y - start.y).rounded())
             }

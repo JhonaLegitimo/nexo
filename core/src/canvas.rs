@@ -209,7 +209,7 @@ impl CanvasDoc {
     }
 }
 
-fn unique_id(seen: &mut HashSet<String>) -> String {
+pub(crate) fn unique_id(seen: &mut HashSet<String>) -> String {
     loop {
         let id = new_id();
         if seen.insert(id.clone()) {
@@ -245,19 +245,15 @@ impl Node {
     }
 
     /// El texto que se muestra (y se busca) para cada tipo de nodo.
-    pub fn display_text(&self) -> String {
-        let pick = |v: &Option<String>| v.clone().unwrap_or_default();
+    pub fn display_text(&self) -> &str {
         match self.kind.as_str() {
-            "text" => pick(&self.text),
-            "file" => pick(&self.file),
-            "link" => pick(&self.url),
-            "group" => pick(&self.label),
-            _ => self
-                .text
-                .clone()
-                .or_else(|| self.label.clone())
-                .unwrap_or_default(),
+            "text" => self.text.as_deref(),
+            "file" => self.file.as_deref(),
+            "link" => self.url.as_deref(),
+            "group" => self.label.as_deref(),
+            _ => self.text.as_deref().or(self.label.as_deref()),
         }
+        .unwrap_or_default()
     }
 }
 

@@ -21,7 +21,10 @@ final class CoreBridge {
     }
 
     func scheduleSave() {
-        saveTimer?.invalidate()
+        if let saveTimer, saveTimer.isValid {
+            saveTimer.fireDate = Date(timeIntervalSinceNow: 0.5)
+            return
+        }
         saveTimer = Timer.scheduledTimer(withTimeInterval: 0.5, repeats: false) { [weak self] _ in
             self?.flushNow()
         }

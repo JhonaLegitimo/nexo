@@ -123,6 +123,47 @@ fn search_ignores_accents_and_case() {
 }
 
 #[test]
+fn limited_search_keeps_titles_first_and_sees_live_edits() {
+    let (_dir, core) = open();
+    core.create_board("Mi acción".into()).unwrap();
+    let a = add(&core, "Bandeja", 0.0, "Acción primera");
+    let b = add(&core, "Bandeja", 400.0, "Acción segunda");
+    core.close_board("Bandeja".into());
+
+    let title = core.search("accion".into(), 1);
+    assert_eq!(title.len(), 1);
+    assert_eq!(title[0].board, "Mi acción");
+    assert_eq!(title[0].card, None);
+    let cached = core.search("accion".into(), 2);
+    assert_eq!(cached.len(), 2);
+    assert_eq!(cached[1].card.as_ref(), Some(&a));
+    core.apply("Bandeja".into(), Op::SetText { id: a, text: "Otro texto".into() }, None).unwrap();
+    let live = core.search("accion".into(), 2);
+    assert_eq!(live.len(), 2);
+    assert_eq!(live[1].card.as_ref(), Some(&b));
+}
+
+#[test]
+fn trimming_releases_read_only_boards_and_keeps_history_and_pending_changes() {
+    let (dir, core) = open();
+    core.open_board("Bandeja".into()).unwrap();
+    core.create_board("Guardado".into()).unwrap();
+    add(&core, "Guardado", 0.0, "Paso deshacible");
+    core.flush();
+    core.create_board("Pendiente".into()).unwrap();
+    add(&core, "Pendiente", 0.0, "Aún sin guardar");
+    core.trim_memory();
+    assert!(core.has_unsaved());
+    assert!(core.can_undo("Guardado".into()));
+    assert_eq!(core.open_board("Pendiente".into()).unwrap().cards[0].text, "Aún sin guardar");
+    fs::write(
+        dir.path().join("Bandeja.canvas"),
+        r#"{"nodes":[{"id":"n","type":"text","text":"Actualizado"}]}"#,
+    ).unwrap();
+    assert_eq!(core.open_board("Bandeja".into()).unwrap().cards[0].text, "Actualizado");
+}
+
+#[test]
 fn rename_and_trash_boards() {
     let (dir, core) = open();
     let info = core.create_board("Ideas sueltas".into()).unwrap();

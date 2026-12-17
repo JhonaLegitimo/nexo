@@ -22,7 +22,6 @@ pub use canvas::{EndKind, Side};
 pub use search::SearchHit;
 
 use board::Board;
-use canvas::CanvasDoc;
 use store::{FileStamp, Store, WriteOutcome};
 
 uniffi::setup_scaffolding!();
@@ -81,6 +80,7 @@ impl Inner {
     fn ensure_loaded(&mut self, id: &str) -> Result<&mut Loaded, NexoError> {
         if !self.loaded.contains_key(id) {
             let (doc, stamp) = self.store.read(id)?;
+            self.search.forget(id);
             self.loaded
                 .insert(id.to_string(), Loaded { board: Board::new(doc), stamp: Some(stamp) });
         }
@@ -199,6 +199,17 @@ impl NexoCore {
         report
     }
 
+    /// Al liberar el panel, descarta la caché de búsqueda y los tableros
+    /// de solo lectura. Conserva los cambios pendientes y el historial vivo.
+    pub fn trim_memory(&self) {
+        let mut inner = self.lock();
+        inner.search = Default::default();
+        inner.loaded.retain(|_, loaded| {
+            let board = &loaded.board;
+            board.dirty || board.can_undo() || board.can_redo()
+        });
+    }
+
     /// Aplica una operación. Las que comparten `group` se deshacen juntas.
     pub fn apply(&self, board: String, op: Op, group: Option<String>) -> Result<BoardDelta, NexoError> {
         let mut inner = self.lock();
@@ -233,9 +244,7 @@ impl NexoCore {
     pub fn search(&self, query: String, limit: u32) -> Vec<SearchHit> {
         let mut guard = self.lock();
         let inner = &mut *guard;
-        let live: HashMap<String, &CanvasDoc> =
-            inner.loaded.iter().map(|(id, l)| (id.clone(), &l.board.doc)).collect();
-        inner.search.search(&inner.store, &live, &query, limit.max(1) as usize)
+        inner.search.search(&inner.store, &inner.loaded, &query, limit.max(1) as usize)
     }
 
     /// Guarda todo lo pendiente.

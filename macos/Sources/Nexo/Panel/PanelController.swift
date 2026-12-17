@@ -37,6 +37,7 @@ final class PanelController: NSObject, NSWindowDelegate {
         if NSApp.isHidden {
             NSApp.unhideWithoutActivation()
         }
+        let alreadyLoaded = panel != nil
         let panel = ensurePanel()
         let wasMinimized = panel.isMiniaturized
         let wasVisible = panel.isVisible || wasMinimized
@@ -51,7 +52,9 @@ final class PanelController: NSObject, NSWindowDelegate {
         panel.makeKey()
         activateApp()
         if !wasVisible {
-            refreshFromDisk()
+            if alreadyLoaded {
+                refreshFromDisk()
+            }
             if let canvas, !(panel.firstResponder is NSText) {
                 panel.makeFirstResponder(canvas)
             }
@@ -96,7 +99,6 @@ final class PanelController: NSObject, NSWindowDelegate {
         self.root = root
         root.setSidebarVisible(Prefs.shared.sidebarVisible)
         root.topBar.setPinned(Prefs.shared.alwaysOnTop)
-        reloadBoards()
         openInitialBoard()
         return panel
     }
@@ -129,6 +131,7 @@ final class PanelController: NSObject, NSWindowDelegate {
         if let board = currentBoard {
             _ = bridge.core.closeBoard(board: board)
         }
+        bridge.core.trimMemory()
         root?.canvas.unload()
         panel.contentView = nil
         // Solo con orderOut AppKit conserva la ventana y sus búferes de dibujo;
@@ -152,19 +155,23 @@ final class PanelController: NSObject, NSWindowDelegate {
 
     // MARK: Tableros
 
-    func reloadBoards() {
+    @discardableResult
+    func reloadBoards() -> [BoardInfo] {
         do {
-            sidebar?.setBoards(try bridge.core.listBoards())
+            let boards = try bridge.core.listBoards()
+            sidebar?.setBoards(boards)
+            return boards
         } catch {
             showBanner(error.nexoMessage)
+            return []
         }
     }
 
     private func openInitialBoard() {
-        var boards = (try? bridge.core.listBoards()) ?? []
+        var boards = reloadBoards()
         if boards.isEmpty, let inbox = try? bridge.core.createBoard(title: "Bandeja") {
             boards = [inbox]
-            reloadBoards()
+            sidebar?.setBoards(boards)
         }
         let preferred = [currentBoard, Prefs.shared.lastBoard].compactMap { $0 }
         let target = preferred.first { id in boards.contains { $0.id == id } } ?? boards.first?.id
@@ -176,17 +183,16 @@ final class PanelController: NSObject, NSWindowDelegate {
 
     func open(board id: String, focusCard: String? = nil) {
         guard let canvas else { return }
-        let switching = id != currentBoard || canvas.model?.id != id
-        if switching {
-            canvas.endEditing()
-            saveViewport()
-            bridge.flushNow()
+        if id == currentBoard, canvas.model?.id == id {
+            if let focusCard { canvas.focus(card: focusCard) }
+            return
         }
+        canvas.endEditing()
+        saveViewport()
+        bridge.flushNow()
         do {
             let snapshot = try bridge.core.openBoard(board: id)
-            if switching {
-                canvas.load(snapshot, viewport: Prefs.shared.viewport(for: id))
-            }
+            canvas.load(snapshot, viewport: Prefs.shared.viewport(for: id))
             currentBoard = id
             Prefs.shared.lastBoard = id
             root?.topBar.title = snapshot.info.title
@@ -256,8 +262,9 @@ final class PanelController: NSObject, NSWindowDelegate {
                 currentBoard = nil
                 canvas?.unload()
                 openInitialBoard()
+            } else {
+                reloadBoards()
             }
-            reloadBoards()
             sidebar?.currentBoard = currentBoard
             let trash = URL(fileURLWithPath: bridge.dataDir).appendingPathComponent(".papelera")
             showBanner("«\(id)» se movió a la papelera de Nexo.", actionTitle: "Mostrar") {
@@ -311,7 +318,6 @@ final class PanelController: NSObject, NSWindowDelegate {
         Prefs.shared.lastBoard = nil
         if panel != nil {
             canvas?.unload()
-            reloadBoards()
             openInitialBoard()
         }
     }

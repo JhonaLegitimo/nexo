@@ -1,13 +1,13 @@
 //! Búsqueda en todos los tableros, sin acentos ni mayúsculas:
 //! «accion» encuentra «Acción» y «nino» encuentra «Niño».
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::ops::Range;
 
-use unicode_normalization::char::is_combining_mark;
-use unicode_normalization::UnicodeNormalization;
+use unicode_normalization::char::{decompose_canonical, is_combining_mark};
 
-use crate::canvas::CanvasDoc;
-use crate::store::{FileStamp, Store};
+use crate::store::{BoardFile, FileStamp, Store};
+use crate::Loaded;
 
 /// Un resultado. `match_start` y `match_len` están en unidades UTF-16
 /// dentro de `snippet`, listas para resaltar en Swift/AppKit.
@@ -23,73 +23,67 @@ pub struct SearchHit {
 }
 
 /// Minúsculas y sin marcas diacríticas.
-pub fn fold(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    for c in s.nfd() {
-        if !is_combining_mark(c) {
-            out.extend(c.to_lowercase());
+fn fold_char(c: char, mut push: impl FnMut(char)) {
+    if c.is_ascii() {
+        push(c.to_ascii_lowercase());
+        return;
+    }
+    decompose_canonical(c, |d| {
+        if !is_combining_mark(d) {
+            d.to_lowercase().for_each(&mut push);
         }
+    });
+}
+
+fn fold(s: &str) -> String {
+    if s.is_ascii() {
+        return s.to_ascii_lowercase();
+    }
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        fold_char(c, |d| out.push(d));
     }
     out
 }
 
-/// Como [`fold`], pero recuerda de qué carácter original sale cada uno.
-fn fold_with_map(s: &str) -> (Vec<char>, Vec<usize>) {
-    let mut out = Vec::with_capacity(s.len());
-    let mut map = Vec::with_capacity(s.len());
-    for (i, c) in s.chars().enumerate() {
-        for d in std::iter::once(c).nfd() {
-            if is_combining_mark(d) {
-                continue;
-            }
-            for l in d.to_lowercase() {
-                out.push(l);
-                map.push(i);
-            }
+/// Convierte el intervalo en bytes del texto plegado al original, sin
+/// construir un mapa de toda la tarjeta para cada resultado.
+fn original_range(text: &str, folded: Range<usize>) -> Range<usize> {
+    let mut offset = 0;
+    let mut start = 0;
+    for (i, c) in text.char_indices() {
+        if offset <= folded.start {
+            start = i;
+        }
+        fold_char(c, |d| offset += d.len_utf8());
+        if offset >= folded.end {
+            return start..i + c.len_utf8();
         }
     }
-    (out, map)
+    0..0
 }
 
-/// Fragmento alrededor de la primera aparición de `term` (ya plegado).
-pub fn snippet(original: &str, term: &str) -> (String, u32, u32) {
-    let (folded, map) = fold_with_map(original);
-    let needle: Vec<char> = term.chars().collect();
-    let chars: Vec<char> = original.chars().collect();
-    let found = if needle.is_empty() || needle.len() > folded.len() {
-        None
-    } else {
-        folded.windows(needle.len()).position(|w| w == needle.as_slice())
-    };
-    let (start, end) = match found {
-        Some(p) => (map[p], map[p + needle.len() - 1] + 1),
-        None => (0, 0),
-    };
-
+fn snippet(text: &str, folded: Range<usize>) -> (String, u32, u32) {
     const BEFORE: usize = 30;
     const AFTER: usize = 90;
-    let from = start.saturating_sub(BEFORE);
-    let to = (end + AFTER).min(chars.len());
-    let flat = |cs: &[char]| -> String {
-        cs.iter()
-            .map(|&c| if c == '\n' || c == '\t' { ' ' } else { c })
-            .collect()
-    };
+    let Range { start, end } = original_range(text, folded);
+    let from = text[..start].char_indices().rev().nth(BEFORE - 1).map_or(0, |(i, _)| i);
+    let to = text[end..].char_indices().nth(AFTER).map_or(text.len(), |(i, _)| end + i);
 
-    let mut out = String::new();
+    let mut out = String::with_capacity(to - from + 6);
     if from > 0 {
         out.push('…');
     }
-    out.push_str(&flat(&chars[from..start]));
-    let match_start = out.encode_utf16().count() as u32;
-    let matched = flat(&chars[start..end]);
-    let match_len = matched.encode_utf16().count() as u32;
-    out.push_str(&matched);
-    out.push_str(&flat(&chars[end..to]));
-    if to < chars.len() {
+    let match_start = text[from..start].encode_utf16().count() + usize::from(from > 0);
+    let match_len = text[start..end].encode_utf16().count();
+    out.extend(text[from..to].chars().map(|c| match c {
+        '\n' | '\t' => ' ',
+        _ => c,
+    }));
+    if to < text.len() {
         out.push('…');
     }
-    (out, match_start, match_len)
+    (out, match_start as u32, match_len as u32)
 }
 
 struct CachedBoard {
@@ -112,51 +106,52 @@ impl SearchCache {
     pub fn search(
         &mut self,
         store: &Store,
-        live: &HashMap<String, &CanvasDoc>,
+        live: &HashMap<String, Loaded>,
         query: &str,
         limit: usize,
     ) -> Vec<SearchHit> {
-        let terms: Vec<String> = fold(query).split_whitespace().map(str::to_string).collect();
-        if terms.is_empty() {
+        let query = fold(query);
+        let terms: Vec<_> = query.split_whitespace().collect();
+        if terms.is_empty() || limit == 0 {
             return Vec::new();
         }
         let Ok(files) = store.list() else {
             return Vec::new();
         };
-        let matches = |folded: &str| terms.iter().all(|t| folded.contains(t.as_str()));
-
-        let mut title_hits = Vec::new();
-        let mut card_hits = Vec::new();
-        for file in &files {
-            if matches(&fold(&file.title)) {
-                let (snip, start, len) = snippet(&file.title, &terms[0]);
-                title_hits.push(SearchHit {
-                    board: file.id.clone(),
-                    board_title: file.title.clone(),
-                    card: None,
-                    snippet: snip,
-                    match_start: start,
-                    match_len: len,
-                });
+        if !self.boards.is_empty() {
+            let present: HashSet<_> = files.iter().map(|f| f.id.as_str()).collect();
+            self.boards.retain(|id, _| present.contains(id.as_str()));
+        }
+        // Los títulos van primero, incluso si un tablero más reciente ya
+        // aporta suficientes tarjetas para llenar la lista.
+        let mut hits = Vec::new();
+        let mut collect = |file: &BoardFile, card: Option<&str>, text: &str, folded: &str| {
+            let Some(start) = folded.find(terms[0]) else { return false };
+            if !terms[1..].iter().all(|&t| folded.contains(t)) {
+                return false;
             }
-
-            let mut push = |card_id: &str, text: &str| {
-                let (snip, start, len) = snippet(text, &terms[0]);
-                card_hits.push(SearchHit {
-                    board: file.id.clone(),
-                    board_title: file.title.clone(),
-                    card: Some(card_id.to_string()),
-                    snippet: snip,
-                    match_start: start,
-                    match_len: len,
-                });
-            };
-
-            if let Some(doc) = live.get(&file.id) {
-                for node in &doc.nodes {
+            let (snippet, match_start, match_len) = snippet(text, start..start + terms[0].len());
+            hits.push(SearchHit {
+                board: file.id.clone(),
+                board_title: file.title.clone(),
+                card: card.map(str::to_owned),
+                snippet,
+                match_start,
+                match_len,
+            });
+            hits.len() == limit
+        };
+        for file in &files {
+            if collect(file, None, &file.title, &fold(&file.title)) {
+                return hits;
+            }
+        }
+        for file in &files {
+            if let Some(loaded) = live.get(&file.id) {
+                for node in &loaded.board.doc.nodes {
                     let text = node.display_text();
-                    if !text.is_empty() && matches(&fold(&text)) {
-                        push(&node.id, &text);
+                    if !text.is_empty() && collect(file, Some(&node.id), text, &fold(text)) {
+                        return hits;
                     }
                 }
                 continue;
@@ -171,13 +166,13 @@ impl SearchCache {
                     Ok((doc, stamp)) => {
                         let cards = doc
                             .nodes
-                            .iter()
+                            .into_iter()
+                            .filter(|n| !n.display_text().is_empty())
                             .map(|n| {
-                                let text = n.display_text();
+                                let text = n.display_text().to_owned();
                                 let folded = fold(&text);
-                                (n.id.clone(), text, folded)
+                                (n.id, text, folded)
                             })
-                            .filter(|(_, text, _)| !text.is_empty())
                             .collect();
                         self.boards.insert(file.id.clone(), CachedBoard { stamp, cards });
                     }
@@ -188,16 +183,14 @@ impl SearchCache {
             }
             if let Some(cached) = self.boards.get(&file.id) {
                 for (id, text, folded) in &cached.cards {
-                    if matches(folded) {
-                        push(id, text);
+                    if collect(file, Some(id), text, folded) {
+                        return hits;
                     }
                 }
             }
         }
 
-        title_hits.extend(card_hits);
-        title_hits.truncate(limit);
-        title_hits
+        hits
     }
 }
 
@@ -213,7 +206,8 @@ mod tests {
     #[test]
     fn snippet_highlights_original_text() {
         let text = "Plan:\nrevisar la Acción principal mañana";
-        let (snip, start, len) = snippet(text, "accion");
+        let offset = fold(text).find("accion").unwrap();
+        let (snip, start, len) = snippet(text, offset..offset + 6);
         let utf16: Vec<u16> = snip.encode_utf16().collect();
         let highlighted =
             String::from_utf16(&utf16[start as usize..(start + len) as usize]).unwrap();
@@ -222,9 +216,22 @@ mod tests {
     }
 
     #[test]
+    fn snippet_maps_emoji_and_combining_accents_to_utf16() {
+        let text = format!("{} 🗂️\tAccio\u{301}n y 📌", "ñ".repeat(60));
+        let folded = fold(&text);
+        for (term, expected) in [("accion", "Accio\u{301}n"), ("📌", "📌")] {
+            let offset = folded.find(term).unwrap();
+            let (snip, start, len) = snippet(&text, offset..offset + term.len());
+            let utf16: Vec<_> = snip.encode_utf16().skip(start as usize).take(len as usize).collect();
+            assert_eq!(String::from_utf16(&utf16).unwrap(), expected);
+            assert!(snip.starts_with('…'));
+        }
+    }
+
+    #[test]
     fn snippet_trims_long_text() {
         let text = format!("{}objetivo{}", "a".repeat(200), "b".repeat(200));
-        let (snip, start, len) = snippet(&text, "objetivo");
+        let (snip, start, len) = snippet(&text, 200..208);
         assert!(snip.starts_with('…') && snip.ends_with('…'));
         assert_eq!(len, 8);
         assert!(start > 0);

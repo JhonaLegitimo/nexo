@@ -7,7 +7,7 @@
 
 use std::collections::{HashMap, HashSet};
 
-use crate::canvas::{new_id, CanvasDoc, Edge, EndKind, Node, Side};
+use crate::canvas::{new_id, unique_id, CanvasDoc, Edge, EndKind, Node, Side};
 use crate::geometry::{best_sides, Rect};
 use crate::{layout, paste, NexoError};
 
@@ -95,6 +95,8 @@ pub enum Op {
 }
 
 type Change<T> = (String, Option<T>, Option<T>);
+// Solo hace falta el orden completo al borrar o reordenar. Las altas se
+// añaden al final en el mismo orden en que aparecen en el parche.
 type Order = Option<(Vec<String>, Vec<String>)>;
 
 #[derive(Debug, Clone, Default)]
@@ -142,36 +144,73 @@ impl Keyed for Edge {
     }
 }
 
-fn diff<T: Keyed + Clone + PartialEq>(before: &[T], after: &[T]) -> (Vec<Change<T>>, Order) {
-    let after_map: HashMap<&str, &T> = after.iter().map(|t| (t.key(), t)).collect();
-    let before_keys: HashSet<&str> = before.iter().map(|t| t.key()).collect();
-    let mut changes = Vec::new();
-    for b in before {
-        match after_map.get(b.key()) {
-            Some(a) if *a == b => {}
-            Some(a) => changes.push((b.key().to_string(), Some(b.clone()), Some((*a).clone()))),
-            None => changes.push((b.key().to_string(), Some(b.clone()), None)),
-        }
+fn keys<T: Keyed>(items: &[T]) -> Vec<String> {
+    items.iter().map(|t| t.key().to_owned()).collect()
+}
+
+fn edit<T: Keyed + Clone + PartialEq>(changes: &mut Vec<Change<T>>, item: &mut T, f: impl FnOnce(&mut T)) {
+    let before = item.clone();
+    f(item);
+    if *item != before {
+        changes.push((item.key().to_owned(), Some(before), Some(item.clone())));
     }
-    for a in after {
-        if !before_keys.contains(a.key()) {
-            changes.push((a.key().to_string(), None, Some(a.clone())));
+}
+
+fn delete<T: Keyed + Clone>(
+    items: &mut Vec<T>,
+    changes: &mut Vec<Change<T>>,
+    remove: impl Fn(&T) -> bool,
+) -> Order {
+    let before = keys(items);
+    items.retain(|item| {
+        if remove(item) {
+            changes.push((item.key().to_owned(), Some(item.clone()), None));
+            false
+        } else {
+            true
         }
-    }
-    let before_ids: Vec<&str> = before.iter().map(|t| t.key()).collect();
-    let after_ids: Vec<&str> = after.iter().map(|t| t.key()).collect();
-    let order = (before_ids != after_ids).then(|| {
-        (
-            before_ids.iter().map(|s| s.to_string()).collect(),
-            after_ids.iter().map(|s| s.to_string()).collect(),
-        )
     });
-    (changes, order)
+    (items.len() != before.len()).then(|| (before, keys(items)))
 }
 
 fn restore_items<T: Keyed + Clone>(items: &mut Vec<T>, changes: &[Change<T>], order: &Order, backward: bool) {
-    let current: Vec<String> = items.iter().map(|t| t.key().to_string()).collect();
-    let mut map: HashMap<String, T> = items.drain(..).map(|t| (t.key().to_string(), t)).collect();
+    if order.is_none() && changes.is_empty() {
+        return;
+    }
+    // Sin bajas ni reordenaciones, basta actualizar en sitio y quitar o
+    // reponer las altas del final. Se mantiene el orden del pegado.
+    let Some((old_order, new_order)) = order else {
+        if let [(id, Some(before), Some(after))] = changes {
+            if let Some(item) = items.iter_mut().find(|item| item.key() == id) {
+                item.clone_from(if backward { before } else { after });
+            }
+            return;
+        }
+        let mut updates = HashMap::new();
+        let mut added = 0;
+        for (id, before, after) in changes {
+            if let (Some(before), Some(after)) = (before, after) {
+                updates.insert(id.as_str(), if backward { before } else { after });
+            } else if let (None, Some(value)) = (before, after) {
+                added += 1;
+                if !backward {
+                    items.push(value.clone());
+                }
+            }
+        }
+        if backward {
+            items.truncate(items.len() - added);
+        }
+        if !updates.is_empty() {
+            for item in items {
+                if let Some(value) = updates.get(item.key()) {
+                    item.clone_from(value);
+                }
+            }
+        }
+        return;
+    };
+    let mut map: HashMap<String, T> = items.drain(..).map(|t| (t.key().to_owned(), t)).collect();
     for (id, before, after) in changes {
         match if backward { before } else { after } {
             Some(value) => {
@@ -182,27 +221,23 @@ fn restore_items<T: Keyed + Clone>(items: &mut Vec<T>, changes: &[Change<T>], or
             }
         }
     }
-    let wanted: &[String] = match order {
-        Some((before, after)) => {
-            if backward {
-                before
-            } else {
-                after
-            }
-        }
-        None => &current,
-    };
+    let wanted = if backward { old_order } else { new_order };
     for id in wanted {
         if let Some(value) = map.remove(id) {
             items.push(value);
         }
     }
-    let mut rest: Vec<T> = map.into_values().collect();
-    rest.sort_by(|a, b| a.key().cmp(b.key()));
-    items.extend(rest);
+    debug_assert!(map.is_empty());
 }
 
 fn merge_changes<T>(prev: &mut Vec<Change<T>>, next: Vec<Change<T>>) {
+    // Al arrastrar una selección, sus tarjetas se repiten en el mismo orden.
+    if prev.iter().map(|c| &c.0).eq(next.iter().map(|c| &c.0)) {
+        for (slot, change) in prev.iter_mut().zip(next) {
+            slot.2 = change.2;
+        }
+        return;
+    }
     for (id, before, after) in next {
         if let Some(slot) = prev.iter_mut().find(|c| c.0 == id) {
             slot.2 = after;
@@ -212,12 +247,19 @@ fn merge_changes<T>(prev: &mut Vec<Change<T>>, next: Vec<Change<T>>) {
     }
 }
 
-fn merge_order(prev: &mut Order, next: Order) {
-    if let Some(next) = next {
-        match prev {
-            Some(p) => p.1 = next.1,
-            None => *prev = Some(next),
+fn merge_order<T>(prev: &mut Order, next: Order, earlier: &[Change<T>], later: &[Change<T>]) {
+    match (prev.as_mut(), next) {
+        (Some(p), Some(n)) => p.1 = n.1,
+        (Some(p), None) => {
+            p.1.extend(later.iter().filter(|c| c.1.is_none()).map(|c| c.0.clone()));
         }
+        (None, Some(mut n)) => {
+            // El grupo empezó con altas: reconstruye el orden previo a ellas.
+            let added = earlier.iter().filter(|c| c.1.is_none()).count();
+            n.0.truncate(n.0.len() - added);
+            *prev = Some(n);
+        }
+        (None, None) => {}
     }
 }
 
@@ -256,49 +298,62 @@ impl Board {
     }
 
     pub fn apply(&mut self, op: Op, group: Option<String>) -> Result<BoardDelta, NexoError> {
-        let before_nodes = self.doc.nodes.clone();
-        let before_edges = self.doc.edges.clone();
-        let created = match self.mutate(op) {
-            Ok(created) => created,
-            Err(e) => {
-                self.doc.nodes = before_nodes;
-                self.doc.edges = before_edges;
-                return Err(e);
-            }
-        };
-        let patch = self.patch_since(&before_nodes, &before_edges);
-        let delta = self.delta(&patch, created);
+        let mut patch = Patch::default();
+        let nodes = self.doc.nodes.len();
+        let edges = self.doc.edges.len();
+        let created = self.mutate(op, &mut patch)?;
+        for n in self.doc.nodes.iter().skip(nodes) {
+            patch.nodes.push((n.id.clone(), None, Some(n.clone())));
+        }
+        for e in self.doc.edges.iter().skip(edges) {
+            patch.edges.push((e.id.clone(), None, Some(e.clone())));
+        }
+        let delta = self.delta(&patch, created, false);
         self.record(patch, group);
         Ok(delta)
     }
 
     /// Ajusta alturas al contenido sin crear un paso de deshacer.
     pub fn fit_heights(&mut self, fits: &[HeightFit]) -> BoardDelta {
-        let before_nodes = self.doc.nodes.clone();
-        let before_edges = self.doc.edges.clone();
-        let mut touched = Vec::new();
-        for fit in fits {
-            if let Some(n) = self.doc.nodes.iter_mut().find(|n| n.id == fit.id) {
-                let h = fit.height.max(MIN_H).round();
-                if (n.height - h).abs() >= 1.0 {
-                    n.height = h;
-                    touched.push(fit.id.clone());
+        let mut cards = Vec::new();
+        let mut fit = |node: &mut Node, height: f64| {
+            let height = height.max(MIN_H).round();
+            if (node.height - height).abs() >= 1.0 {
+                node.height = height;
+                cards.push(card_of(node));
+            }
+        };
+        match fits {
+            [] => return BoardDelta::default(),
+            [one] => {
+                if let Ok(node) = self.node_mut(&one.id) {
+                    fit(node, one.height);
+                }
+            }
+            _ => {
+                let heights: HashMap<_, _> = fits.iter().map(|f| (f.id.as_str(), f.height)).collect();
+                for node in &mut self.doc.nodes {
+                    if let Some(&height) = heights.get(node.id.as_str()) {
+                        fit(node, height);
+                    }
                 }
             }
         }
-        self.reflow(&touched);
-        let patch = self.patch_since(&before_nodes, &before_edges);
-        if !patch.is_empty() {
-            self.dirty = true;
+        if cards.is_empty() {
+            return BoardDelta::default();
         }
-        self.delta(&patch, Vec::new())
+        self.dirty = true;
+        let mut patch = Patch::default();
+        let touched = cards.iter().map(|c| c.id.as_str()).collect();
+        self.reflow(&touched, &mut patch);
+        BoardDelta { cards, ..self.delta(&patch, Vec::new(), false) }
     }
 
     pub fn undo(&mut self) -> Option<BoardDelta> {
         let patch = self.undo.pop()?;
         restore_items(&mut self.doc.nodes, &patch.nodes, &patch.node_order, true);
         restore_items(&mut self.doc.edges, &patch.edges, &patch.edge_order, true);
-        let delta = self.delta(&patch, Vec::new());
+        let delta = self.delta(&patch, Vec::new(), true);
         self.redo.push(patch);
         self.open_group = None;
         self.dirty = true;
@@ -309,17 +364,11 @@ impl Board {
         let patch = self.redo.pop()?;
         restore_items(&mut self.doc.nodes, &patch.nodes, &patch.node_order, false);
         restore_items(&mut self.doc.edges, &patch.edges, &patch.edge_order, false);
-        let delta = self.delta(&patch, Vec::new());
+        let delta = self.delta(&patch, Vec::new(), false);
         self.undo.push(patch);
         self.open_group = None;
         self.dirty = true;
         Some(delta)
-    }
-
-    fn patch_since(&self, before_nodes: &[Node], before_edges: &[Edge]) -> Patch {
-        let (nodes, node_order) = diff(before_nodes, &self.doc.nodes);
-        let (edges, edge_order) = diff(before_edges, &self.doc.edges);
-        Patch { nodes, node_order, edges, edge_order }
     }
 
     fn record(&mut self, patch: Patch, group: Option<String>) {
@@ -331,10 +380,10 @@ impl Board {
         let merge = group.is_some() && group == self.open_group && !self.undo.is_empty();
         if merge {
             let top = self.undo.last_mut().expect("hay pasos para deshacer");
+            merge_order(&mut top.node_order, patch.node_order, &top.nodes, &patch.nodes);
+            merge_order(&mut top.edge_order, patch.edge_order, &top.edges, &patch.edges);
             merge_changes(&mut top.nodes, patch.nodes);
-            merge_order(&mut top.node_order, patch.node_order);
             merge_changes(&mut top.edges, patch.edges);
-            merge_order(&mut top.edge_order, patch.edge_order);
             top.compact();
             if top.is_empty() {
                 self.undo.pop();
@@ -350,31 +399,32 @@ impl Board {
         self.open_group = group;
     }
 
-    /// Cambios para la interfaz, leídos del estado actual.
-    fn delta(&self, patch: &Patch, created: Vec<String>) -> BoardDelta {
-        let nodes: HashMap<&str, &Node> = self.doc.nodes.iter().map(|n| (n.id.as_str(), n)).collect();
-        let rects: HashMap<&str, Rect> = nodes.iter().map(|(k, n)| (*k, n.rect())).collect();
-        let edges: HashMap<&str, &Edge> = self.doc.edges.iter().map(|e| (e.id.as_str(), e)).collect();
+    /// El parche ya contiene los valores que recibe la interfaz en cada dirección.
+    fn delta(&self, patch: &Patch, created: Vec<String>, backward: bool) -> BoardDelta {
         let mut delta = BoardDelta { created, ..BoardDelta::default() };
-        for (id, _, _) in &patch.nodes {
-            match nodes.get(id.as_str()) {
+        for (id, before, after) in &patch.nodes {
+            match if backward { before } else { after } {
                 Some(n) => delta.cards.push(card_of(n)),
                 None => delta.removed_cards.push(id.clone()),
             }
         }
-        for (id, _, _) in &patch.edges {
-            match edges.get(id.as_str()).and_then(|e| arrow_of(e, &rects)) {
+        let mut rects = None;
+        for (id, before, after) in &patch.edges {
+            let edge = if backward { before } else { after };
+            match edge.as_ref().and_then(|e| arrow_of(e, rects.get_or_insert_with(|| self.rects()))) {
                 Some(arrow) => delta.arrows.push(arrow),
                 None => delta.removed_arrows.push(id.clone()),
             }
         }
-        if patch.node_order.is_some() {
-            delta.order = Some(self.doc.nodes.iter().map(|n| n.id.clone()).collect());
+        if patch.node_order.is_some() || patch.nodes.iter().any(|c| c.1.is_none()) {
+            delta.order = Some(keys(&self.doc.nodes));
         }
         delta
     }
 
-    fn mutate(&mut self, op: Op) -> Result<Vec<String>, NexoError> {
+    /// Cada operación valida las referencias antes de modificar el documento.
+    /// Las altas se registran en apply, las ediciones y bajas aquí.
+    fn mutate(&mut self, op: Op, patch: &mut Patch) -> Result<Vec<String>, NexoError> {
         match op {
             Op::AddCard { x, y, width, height, text, color } => {
                 let w = if width > 0.0 { width.max(MIN_W) } else { DEFAULT_W };
@@ -386,10 +436,10 @@ impl Board {
                 Ok(vec![id])
             }
             Op::AddConnected { from, text } => {
-                let parent = self.node(&from)?.clone();
+                let parent = self.node(&from)?;
                 let w = if parent.is_group() { DEFAULT_W } else { parent.width.max(MIN_W).round() };
                 let h = estimate_height(&text, w);
-                let (x, y) = self.child_spot(&parent, w, h);
+                let (x, y) = self.child_spot(parent, w, h);
                 let id = self.fresh_id();
                 self.doc.nodes.push(Node::text(id.clone(), x, y, w, h, text));
                 self.connect(&from, &id, None);
@@ -404,9 +454,9 @@ impl Board {
                     .map(|e| e.from_node.clone())
                     .filter(|p| self.has_node(p));
                 if let Some(parent) = parent {
-                    return self.mutate(Op::AddConnected { from: parent, text });
+                    return self.mutate(Op::AddConnected { from: parent, text }, patch);
                 }
-                let sibling = self.node(&of)?.clone();
+                let sibling = self.node(&of)?;
                 let w = sibling.width.max(MIN_W).round();
                 let h = estimate_height(&text, w);
                 let (x, y) = self.free_spot(sibling.x, sibling.y + sibling.height + GAP_Y, w, h);
@@ -415,50 +465,53 @@ impl Board {
                 Ok(vec![id])
             }
             Op::SetText { id, text } => {
-                let node = self.node_mut(&id)?;
-                match node.kind.as_str() {
+                edit(&mut patch.nodes, self.node_mut(&id)?, |node| match node.kind.as_str() {
                     "group" => node.label = Some(text),
                     "file" | "link" => {}
                     _ => node.text = Some(text),
-                }
+                });
                 Ok(Vec::new())
             }
             Op::Move { ids, dx, dy } => {
                 let set: HashSet<&str> = ids.iter().map(String::as_str).collect();
                 for n in self.doc.nodes.iter_mut().filter(|n| set.contains(n.id.as_str())) {
-                    n.x = (n.x + dx).round();
-                    n.y = (n.y + dy).round();
+                    edit(&mut patch.nodes, n, |n| {
+                        n.x = (n.x + dx).round();
+                        n.y = (n.y + dy).round();
+                    });
                 }
-                self.reflow(&ids);
+                self.reflow(&set, patch);
                 Ok(Vec::new())
             }
             Op::SetFrame { id, x, y, width, height } => {
-                let node = self.node_mut(&id)?;
-                node.x = x.round();
-                node.y = y.round();
-                node.width = width.max(MIN_W).round();
-                node.height = height.max(MIN_H).round();
-                self.reflow(&[id]);
+                edit(&mut patch.nodes, self.node_mut(&id)?, |node| {
+                    node.x = x.round();
+                    node.y = y.round();
+                    node.width = width.max(MIN_W).round();
+                    node.height = height.max(MIN_H).round();
+                });
+                self.reflow(&HashSet::from([id.as_str()]), patch);
                 Ok(Vec::new())
             }
             Op::SetColor { ids, color } => {
                 let color = clean(color);
                 let set: HashSet<&str> = ids.iter().map(String::as_str).collect();
                 for n in self.doc.nodes.iter_mut().filter(|n| set.contains(n.id.as_str())) {
-                    n.color = color.clone();
+                    edit(&mut patch.nodes, n, |n| n.color = color.clone());
                 }
                 for e in self.doc.edges.iter_mut().filter(|e| set.contains(e.id.as_str())) {
-                    e.color = color.clone();
+                    edit(&mut patch.edges, e, |e| e.color = color.clone());
                 }
                 Ok(Vec::new())
             }
             Op::Delete { ids } => {
                 let set: HashSet<&str> = ids.iter().map(String::as_str).collect();
-                self.doc.nodes.retain(|n| !set.contains(n.id.as_str()));
-                self.doc.edges.retain(|e| {
-                    !set.contains(e.id.as_str())
-                        && !set.contains(e.from_node.as_str())
-                        && !set.contains(e.to_node.as_str())
+                patch.node_order =
+                    delete(&mut self.doc.nodes, &mut patch.nodes, |n| set.contains(n.id.as_str()));
+                patch.edge_order = delete(&mut self.doc.edges, &mut patch.edges, |e| {
+                    set.contains(e.id.as_str())
+                        || set.contains(e.from_node.as_str())
+                        || set.contains(e.to_node.as_str())
                 });
                 Ok(Vec::new())
             }
@@ -474,38 +527,45 @@ impl Board {
                 Ok(Vec::new())
             }
             Op::SetLabel { id, label } => {
-                self.edge_mut(&id)?.label = clean(label);
+                edit(&mut patch.edges, self.edge_mut(&id)?, |e| e.label = clean(label));
                 Ok(Vec::new())
             }
             Op::SetEnds { id, from_end, to_end } => {
-                let edge = self.edge_mut(&id)?;
-                edge.from_end = (from_end != EndKind::Plain).then_some(from_end);
-                edge.to_end = (to_end != EndKind::Arrow).then_some(to_end);
+                edit(&mut patch.edges, self.edge_mut(&id)?, |edge| {
+                    edge.from_end = (from_end != EndKind::Plain).then_some(from_end);
+                    edge.to_end = (to_end != EndKind::Arrow).then_some(to_end);
+                });
                 Ok(Vec::new())
             }
             Op::Reverse { id } => {
-                let edge = self.edge_mut(&id)?;
-                std::mem::swap(&mut edge.from_node, &mut edge.to_node);
-                std::mem::swap(&mut edge.from_side, &mut edge.to_side);
+                edit(&mut patch.edges, self.edge_mut(&id)?, |edge| {
+                    std::mem::swap(&mut edge.from_node, &mut edge.to_node);
+                    std::mem::swap(&mut edge.from_side, &mut edge.to_side);
+                });
                 Ok(Vec::new())
             }
             Op::ToFront { ids } => {
                 let set: HashSet<&str> = ids.iter().map(String::as_str).collect();
+                let before = keys(&self.doc.nodes);
                 let (front, back): (Vec<Node>, Vec<Node>) = std::mem::take(&mut self.doc.nodes)
                     .into_iter()
                     .partition(|n| set.contains(n.id.as_str()));
                 self.doc.nodes = back;
                 self.doc.nodes.extend(front);
+                if before.iter().ne(self.doc.nodes.iter().map(|n| &n.id)) {
+                    patch.node_order = Some((before, keys(&self.doc.nodes)));
+                }
                 Ok(Vec::new())
             }
             Op::Duplicate { ids, dx, dy } => {
                 let set: HashSet<&str> = ids.iter().map(String::as_str).collect();
                 let originals: Vec<Node> =
                     self.doc.nodes.iter().filter(|n| set.contains(n.id.as_str())).cloned().collect();
+                let mut used = self.used_ids();
                 let mut map: HashMap<String, String> = HashMap::new();
                 let mut created = Vec::new();
                 for mut node in originals {
-                    let id = self.fresh_id();
+                    let id = unique_id(&mut used);
                     map.insert(node.id.clone(), id.clone());
                     node.id = id.clone();
                     node.x = (node.x + dx).round();
@@ -521,7 +581,7 @@ impl Board {
                     .cloned()
                     .collect();
                 for mut edge in copies {
-                    edge.id = self.fresh_id();
+                    edge.id = unique_id(&mut used);
                     edge.from_node = map[&edge.from_node].clone();
                     edge.to_node = map[&edge.to_node].clone();
                     self.doc.edges.push(edge);
@@ -529,7 +589,7 @@ impl Board {
                 Ok(created)
             }
             Op::Arrange { ids } => {
-                self.arrange(&ids);
+                self.arrange(&ids, patch);
                 Ok(Vec::new())
             }
             Op::PasteList { text, x, y } => Ok(self.paste_list(&text, x, y)),
@@ -574,6 +634,13 @@ impl Board {
         }
     }
 
+    /// Al pegar o duplicar en bloque, se comprueba la unicidad de cada id en O(1).
+    fn used_ids(&self) -> HashSet<String> {
+        self.doc.nodes.iter().map(|n| n.id.clone())
+            .chain(self.doc.edges.iter().map(|e| e.id.clone()))
+            .collect()
+    }
+
     fn connect(&mut self, from: &str, to: &str, label: Option<String>) -> String {
         let (from_side, to_side) = match (self.node(from), self.node(to)) {
             (Ok(a), Ok(b)) => best_sides(a.rect(), b.rect()),
@@ -587,11 +654,10 @@ impl Board {
     }
 
     /// Recalcula los lados de las flechas de las tarjetas que cambiaron.
-    fn reflow(&mut self, ids: &[String]) {
-        if ids.is_empty() {
+    fn reflow(&mut self, set: &HashSet<&str>, patch: &mut Patch) {
+        if set.is_empty() || self.doc.edges.is_empty() {
             return;
         }
-        let set: HashSet<&str> = ids.iter().map(String::as_str).collect();
         let rects: HashMap<&str, Rect> = self.doc.nodes.iter().map(|n| (n.id.as_str(), n.rect())).collect();
         for edge in self.doc.edges.iter_mut() {
             if !(set.contains(edge.from_node.as_str()) || set.contains(edge.to_node.as_str())) {
@@ -599,8 +665,12 @@ impl Board {
             }
             if let (Some(a), Some(b)) = (rects.get(edge.from_node.as_str()), rects.get(edge.to_node.as_str())) {
                 let (from_side, to_side) = best_sides(*a, *b);
-                edge.from_side = Some(from_side);
-                edge.to_side = Some(to_side);
+                if edge.from_side != Some(from_side) || edge.to_side != Some(to_side) {
+                    edit(&mut patch.edges, edge, |edge| {
+                        edge.from_side = Some(from_side);
+                        edge.to_side = Some(to_side);
+                    });
+                }
             }
         }
     }
@@ -641,7 +711,7 @@ impl Board {
         (x.round(), y.round())
     }
 
-    fn arrange(&mut self, ids: &[String]) {
+    fn arrange(&mut self, ids: &[String], patch: &mut Patch) {
         let wanted: Option<HashSet<&str>> =
             (!ids.is_empty()).then(|| ids.iter().map(String::as_str).collect());
         let idx: Vec<usize> = self
@@ -676,10 +746,12 @@ impl Board {
         let moved: Vec<String> = idx.iter().map(|&i| self.doc.nodes[i].id.clone()).collect();
         for (k, &i) in idx.iter().enumerate() {
             let (x, y) = positions[k];
-            self.doc.nodes[i].x = x.round();
-            self.doc.nodes[i].y = y.round();
+            edit(&mut patch.nodes, &mut self.doc.nodes[i], |node| {
+                node.x = x.round();
+                node.y = y.round();
+            });
         }
-        self.reflow(&moved);
+        self.reflow(&moved.iter().map(String::as_str).collect(), patch);
     }
 
     fn paste_list(&mut self, text: &str, x: f64, y: f64) -> Vec<String> {
@@ -693,9 +765,10 @@ impl Board {
         let block_h = rel.iter().zip(&heights).map(|(p, h)| p.1 + h).fold(0.0, f64::max);
         let (bx, by) = self.free_spot(x, y, block_w, block_h);
 
+        let mut used = self.used_ids();
         let mut ids = Vec::with_capacity(items.len());
         for (k, item) in items.iter().enumerate() {
-            let id = self.fresh_id();
+            let id = unique_id(&mut used);
             self.doc.nodes.push(Node::text(
                 id.clone(),
                 (bx + rel[k].0).round(),
@@ -708,7 +781,7 @@ impl Board {
         }
         for (k, item) in items.iter().enumerate() {
             if let Some(parent) = item.parent {
-                let id = self.fresh_id();
+                let id = unique_id(&mut used);
                 self.doc
                     .edges
                     .push(Edge::new(id, ids[parent].clone(), Side::Right, ids[k].clone(), Side::Left));
@@ -742,7 +815,7 @@ fn card_of(n: &Node) -> Card {
         width: n.width,
         height: n.height,
         color: n.color.clone(),
-        text: n.display_text(),
+        text: n.display_text().to_owned(),
     }
 }
 
@@ -908,6 +981,108 @@ mod tests {
         assert_eq!(d.cards[0].height, 120.0);
         assert_eq!(b.undo.len(), steps);
         assert!(b.dirty);
+    }
+
+    #[test]
+    fn append_and_redo_keep_the_order_without_two_lists_per_step() {
+        let mut b = Board::new(CanvasDoc::default());
+        let first = add(&mut b, 0.0, 0.0, "Primera");
+        let d = b.apply(
+            Op::PasteList { text: "A\n\tB\n\tC\nD\n\tE".into(), x: 0.0, y: 300.0 },
+            None,
+        ).unwrap();
+        let full = b.doc.clone();
+        let patch = b.undo.last().unwrap();
+        assert!(patch.node_order.is_none() && patch.edge_order.is_none());
+        assert_eq!(d.order, Some(keys(&full.nodes)));
+        let undo = b.undo().unwrap();
+        assert_eq!(undo.order, Some(vec![first]));
+        assert_eq!(undo.removed_cards, d.created);
+        assert_eq!(undo.removed_arrows.len(), 3);
+        let redo = b.redo().unwrap();
+        assert_eq!(redo.order, d.order);
+        assert_eq!(redo.cards, d.cards);
+        assert_eq!(redo.arrows, d.arrows);
+        assert_eq!(b.doc, full);
+    }
+
+    #[test]
+    fn merged_inserts_deletes_and_reordering_restore_both_orders() {
+        let mut b = Board::new(CanvasDoc::default());
+        let a = add(&mut b, 0.0, 0.0, "A");
+        let c = add(&mut b, 400.0, 0.0, "C");
+        b.apply(Op::Connect { from: a.clone(), to: c.clone(), label: None }, None).unwrap();
+        let initial = b.doc.clone();
+        let group = Some("operaciones".to_owned());
+        b.apply(Op::AddConnected { from: a.clone(), text: "B".into() }, group.clone()).unwrap();
+        b.apply(Op::ToFront { ids: vec![a.clone()] }, group.clone()).unwrap();
+        b.apply(Op::Delete { ids: vec![c] }, group.clone()).unwrap();
+        b.apply(Op::AddConnected { from: a, text: "D".into() }, group).unwrap();
+        let full = b.doc.clone();
+        assert_eq!(b.undo().unwrap().order, Some(keys(&initial.nodes)));
+        assert_eq!(b.doc, initial);
+        assert_eq!(b.redo().unwrap().order, Some(keys(&full.nodes)));
+        assert_eq!(b.doc, full);
+    }
+
+    #[test]
+    fn grouped_drag_and_insertion_update_only_the_affected_items() {
+        let mut b = Board::new(CanvasDoc::default());
+        let a = add(&mut b, 0.0, 0.0, "A");
+        let c = add(&mut b, 400.0, 0.0, "C");
+        add(&mut b, 800.0, 0.0, "Otra");
+        let initial = b.doc.clone();
+        let group = Some("grupo".to_owned());
+        for _ in 0..3 {
+            let op = Op::Move { ids: vec![c.clone(), a.clone()], dx: 5.0, dy: 2.0 };
+            let delta = b.apply(op, group.clone()).unwrap();
+            assert_eq!(delta.cards.len(), 2);
+            assert!(delta.order.is_none());
+        }
+        let d = b.apply(Op::AddConnected { from: c, text: "D".into() }, group.clone()).unwrap();
+        let edge = d.arrows[0].id.clone();
+        b.apply(Op::Reverse { id: edge.clone() }, group.clone()).unwrap();
+        b.apply(Op::SetLabel { id: edge, label: Some("flecha".into()) }, group).unwrap();
+        let full = b.doc.clone();
+        assert!(b.undo.last().unwrap().node_order.is_none());
+        assert_eq!(b.undo().unwrap().removed_cards, d.created);
+        assert_eq!(b.doc, initial);
+        assert_eq!(b.redo().unwrap().arrows, b.arrows());
+        assert_eq!(b.doc, full);
+    }
+
+    #[test]
+    fn unchanged_edits_do_not_dirty_the_board_or_clear_redo() {
+        let mut b = Board::new(CanvasDoc::default());
+        let a = add(&mut b, 0.0, 0.0, "A");
+        add(&mut b, 400.0, 0.0, "B");
+        b.undo();
+        b.dirty = false;
+        let d = b.apply(Op::SetText { id: a.clone(), text: "A".into() }, None).unwrap();
+        assert_eq!(d, BoardDelta::default());
+        assert_eq!(b.apply(Op::ToFront { ids: vec![a] }, None).unwrap(), BoardDelta::default());
+        assert!(!b.dirty);
+        assert!(b.can_redo());
+    }
+
+    #[test]
+    fn batch_heights_send_only_net_changes_and_recompute_arrow_sides() {
+        let mut b = Board::new(CanvasDoc::default());
+        let a = add(&mut b, 0.0, 0.0, "A");
+        let c = add(&mut b, 280.0, 500.0, "C");
+        b.apply(Op::Connect { from: a.clone(), to: c.clone(), label: None }, None).unwrap();
+        assert_eq!(b.arrows()[0].from_side, Side::Bottom);
+        let d = b.fit_heights(&[
+            HeightFit { id: c.clone(), height: 120.0 },
+            HeightFit { id: a.clone(), height: 550.0 },
+            HeightFit { id: "ausente".into(), height: 40.0 },
+            HeightFit { id: c, height: 40.0 },
+        ]);
+        assert_eq!(d.cards.len(), 1);
+        assert_eq!(d.cards[0].id, a);
+        assert_eq!(d.arrows, b.arrows());
+        assert_eq!(d.arrows[0].from_side, Side::Right);
+        assert_eq!(b.fit_heights(&[]), BoardDelta::default());
     }
 
     #[test]

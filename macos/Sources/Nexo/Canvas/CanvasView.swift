@@ -34,6 +34,7 @@ final class CanvasView: NSView {
     var hoverCard: String?
     var drag: CanvasDrag = .none
     var layouts: [String: CardLayout] = [:]
+    private var labelSizes: [String: CGSize] = [:]
     var flashCard: String?
     var flashTimer: Timer?
     var animation: (offsets: [String: CGVector], start: CFTimeInterval, duration: CFTimeInterval)?
@@ -77,6 +78,7 @@ final class CanvasView: NSView {
         endEditing()
         model = BoardModel(snapshot)
         layouts.removeAll()
+        labelSizes.removeAll()
         selectedCards.removeAll()
         selectedArrows.removeAll()
         anchorCard = nil
@@ -100,6 +102,7 @@ final class CanvasView: NSView {
         endEditing()
         model = BoardModel(snapshot)
         layouts.removeAll()
+        labelSizes.removeAll()
         selectedCards = selectedCards.filter { model?.cards[$0] != nil }
         selectedArrows = selectedArrows.filter { model?.arrows[$0] != nil }
         needsDisplay = true
@@ -109,6 +112,7 @@ final class CanvasView: NSView {
         endEditing()
         model = nil
         layouts.removeAll()
+        labelSizes.removeAll()
         selectedCards.removeAll()
         selectedArrows.removeAll()
         needsDisplay = true
@@ -149,8 +153,12 @@ final class CanvasView: NSView {
     /// Rectángulo en pantalla, incluida la animación de «Ordenar».
     func displayRect(_ id: String) -> CGRect {
         guard let card = model?.cards[id] else { return .null }
+        return displayRect(card)
+    }
+
+    func displayRect(_ card: Card) -> CGRect {
         var r = CGRect(x: card.x, y: card.y, width: card.width, height: card.height)
-        if let animation, let offset = animation.offsets[id] {
+        if let animation, let offset = animation.offsets[card.id] {
             let t = min(1, (CACurrentMediaTime() - animation.start) / animation.duration)
             let remaining = pow(1 - t, 3)
             r.origin.x += offset.dx * remaining
@@ -251,7 +259,14 @@ final class CanvasView: NSView {
         guard let model else { return nil }
         do {
             let delta = try bridge.core.apply(board: model.id, op: op, group: group)
-            absorb(delta)
+            if case let .setText(id, _) = op, id == session?.cardId {
+                // El NSTextView ya dibuja el texto. Solo cambia el lienzo
+                // si cambia la altura o se desplaza la vista.
+                model.apply(delta)
+                bridge.scheduleSave()
+            } else {
+                absorb(delta)
+            }
             return delta
         } catch {
             controller?.showBanner(error.nexoMessage)
@@ -264,6 +279,12 @@ final class CanvasView: NSView {
         model.apply(delta)
         for id in delta.removedCards {
             layouts[id] = nil
+        }
+        for arrow in delta.arrows {
+            labelSizes[arrow.id] = nil
+        }
+        for id in delta.removedArrows {
+            labelSizes[id] = nil
         }
         if !delta.removedCards.isEmpty || !delta.removedArrows.isEmpty {
             selectedCards = selectedCards.filter { model.cards[$0] != nil }
@@ -314,14 +335,15 @@ final class CanvasView: NSView {
         drawGrid(dirty, dark: dark)
         guard let model, let ctx = NSGraphicsContext.current?.cgContext else { return }
 
-        let visible = worldRect(dirty).insetBy(dx: -40, dy: -40)
+        let margin = max(40, 8 / scale)
+        let visible = worldRect(dirty).insetBy(dx: -margin, dy: -margin)
         ctx.saveGState()
         ctx.scaleBy(x: scale, y: scale)
         ctx.translateBy(x: -origin.x, y: -origin.y)
 
         for id in model.order {
             guard let card = model.cards[id], card.kind == "group" else { continue }
-            let r = displayRect(id)
+            let r = displayRect(card)
             if r.intersects(visible) {
                 drawGroup(card, r, dark: dark)
             }
@@ -332,12 +354,19 @@ final class CanvasView: NSView {
             }
         }
         drawConnectionDraft(dark: dark)
+        var drawn = 0
         for id in model.order {
             guard let card = model.cards[id], card.kind != "group" else { continue }
-            let r = displayRect(id)
+            let r = displayRect(card)
             if r.intersects(visible) {
                 drawCard(card, r, dark: dark)
+                drawn += 1
             }
+        }
+        // Al recorrer un tablero grande, limpia por lotes las maquetas
+        // que salieron de la vista, sin descartar las que se siguen dibujando.
+        if dirty == bounds, layouts.count > max(256, drawn * 2) {
+            layouts = layouts.filter { displayRect($0.key).intersects(visible) }
         }
         for id in model.arrowOrder {
             if let arrow = model.arrows[id] {
@@ -366,7 +395,9 @@ final class CanvasView: NSView {
         while step * scale < 14 {
             step *= 2
         }
-        let world = worldRect(dirty)
+        // Incluye puntos cuyo centro queda justo fuera del repintado parcial.
+        let area = dirty.insetBy(dx: -1, dy: -1)
+        let world = worldRect(area)
         let viewStep = step * scale
         let firstX = (ceil(world.minX / step) * step - origin.x) * scale
         let firstY = (ceil(world.minY / step) * step - origin.y) * scale
@@ -374,9 +405,9 @@ final class CanvasView: NSView {
         var rects: [CGRect] = []
         rects.reserveCapacity(Int((dirty.width / viewStep + 2) * (dirty.height / viewStep + 2)))
         var y = firstY
-        while y <= dirty.maxY {
+        while y <= area.maxY {
             var x = firstX
-            while x <= dirty.maxX {
+            while x <= area.maxX {
                 rects.append(CGRect(x: x - dot / 2, y: y - dot / 2, width: dot, height: dot))
                 x += viewStep
             }
@@ -516,7 +547,13 @@ final class CanvasView: NSView {
 
     func labelRect(for arrow: Arrow) -> CGRect? {
         guard let label = arrow.label, !label.isEmpty, let curve = curve(for: arrow) else { return nil }
-        let size = NSAttributedString(string: label, attributes: [.font: CanvasView.labelFont]).size()
+        let size: CGSize
+        if let cached = labelSizes[arrow.id] {
+            size = cached
+        } else {
+            size = NSAttributedString(string: label, attributes: [.font: CanvasView.labelFont]).size()
+            labelSizes[arrow.id] = size
+        }
         let mid = curve.point(0.5)
         return CGRect(x: mid.x - size.width / 2 - 7, y: mid.y - size.height / 2 - 3,
                       width: size.width + 14, height: size.height + 6)

@@ -10,6 +10,8 @@ final class HotCorner {
     private let action: () -> Void
     private var globalMonitor: Any?
     private var localMonitor: Any?
+    private var screenObserver: NSObjectProtocol?
+    private var screenFrames: [NSRect] = []
     private var dwell: Timer?
     /// Hay que salir de la esquina antes de que vuelva a dispararse.
     private var armed = true
@@ -24,6 +26,13 @@ final class HotCorner {
     private func restart() {
         stop()
         guard position != .none else { return }
+        // La geometría solo cambia al reconfigurar las pantallas.
+        screenFrames = NSScreen.screens.map(\.frame)
+        screenObserver = NotificationCenter.default.addObserver(
+            forName: NSApplication.didChangeScreenParametersNotification, object: nil, queue: .main
+        ) { [weak self] _ in
+            self?.screenFrames = NSScreen.screens.map(\.frame)
+        }
         globalMonitor = NSEvent.addGlobalMonitorForEvents(matching: [.mouseMoved, .leftMouseDragged]) { [weak self] _ in
             self?.check()
         }
@@ -36,6 +45,8 @@ final class HotCorner {
     private func stop() {
         if let globalMonitor { NSEvent.removeMonitor(globalMonitor) }
         if let localMonitor { NSEvent.removeMonitor(localMonitor) }
+        if let screenObserver { NotificationCenter.default.removeObserver(screenObserver) }
+        screenObserver = nil
         globalMonitor = nil
         localMonitor = nil
         dwell?.invalidate()
@@ -61,10 +72,9 @@ final class HotCorner {
     }
 
     private func isInCorner(_ p: NSPoint) -> Bool {
-        guard let screen = NSScreen.screens.first(where: { $0.frame.insetBy(dx: -1, dy: -1).contains(p) }) else {
+        guard let f = screenFrames.first(where: { $0.insetBy(dx: -1, dy: -1).contains(p) }) else {
             return false
         }
-        let f = screen.frame
         let r = HotCorner.reach
         let left = p.x <= f.minX + r
         let right = p.x >= f.maxX - r - 1

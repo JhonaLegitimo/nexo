@@ -152,12 +152,12 @@ extension CanvasView: NSTextViewDelegate, NSTextFieldDelegate {
            let delta = try? bridge.core.fitHeights(board: model.id, fits: [HeightFit(id: current.cardId, height: height)]) {
             model.apply(delta)
             bridge.scheduleSave()
+            layoutEditor()
+            needsDisplay = true
         }
-        layoutEditor()
         if let r = model.rect(current.cardId) {
             ensureVisible(CGRect(x: r.minX, y: max(r.minY, r.maxY - 60), width: r.width, height: min(60, r.height)))
         }
-        needsDisplay = true
     }
 
     func undoManager(for view: NSTextView) -> UndoManager? {

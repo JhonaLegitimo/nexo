@@ -89,8 +89,33 @@ Medido con `footprint` en esta Mac (macOS 27, Apple Silicon):
 | Nexo oculto más de 10 minutos | ~17 MB |
 | Notas recién abierta, en segundo plano | ~56–63 MB |
 
-Tras 10 minutos oculto, Nexo libera la ventana y la vuelve a crear al instante cuando lo abres.
-En reposo no usa CPU.
+Tras 10 minutos oculto, Nexo libera la ventana, la caché de búsqueda y los tableros
+consultados sin cambios ni historial. Al volver a abrirlo, reconstruye el panel.
+
+### Prueba de rendimiento del núcleo
+
+La prueba usa una carpeta temporal con 2.000 tarjetas y 1.800 flechas. Mide las
+operaciones del núcleo Rust, sin incluir el dibujo de AppKit ni las notas personales.
+
+```bash
+cargo build --release -p nexo-core --example rendimiento
+/usr/bin/time -l target/release/examples/rendimiento
+```
+
+Medianas de tres ejecuciones en la misma Mac con Apple Silicon. Los tiempos son
+por operación. El pico de memoria del proceso incluye el historial de 281 altas
+de tarjetas al final de cada ejecución.
+
+| Medida | Versión `840e8c2` | Con los cambios |
+| --- | ---: | ---: |
+| Editar el texto de una tarjeta | 543 µs | 3,5 µs |
+| Mover una tarjeta | 633 µs | 78 µs |
+| Ajustar una altura | 609 µs | 66 µs |
+| Deshacer y rehacer | 979 µs | 7,3 µs |
+| Buscar con límite de 80 resultados | 2.031 µs | 31 µs |
+| Buscar sin coincidencias | 556 µs | 197 µs |
+| Añadir una tarjeta | 684 µs | 42 µs |
+| Pico de memoria del proceso de prueba | 64,9 MB | 8,1 MB |
 
 ## Estructura
 
