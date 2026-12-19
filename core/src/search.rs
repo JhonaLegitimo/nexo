@@ -3,11 +3,12 @@
 
 use std::collections::{HashMap, HashSet};
 use std::ops::Range;
+use std::sync::Arc;
 
 use unicode_normalization::char::{decompose_canonical, is_combining_mark};
 
+use crate::canvas::CanvasDoc;
 use crate::store::{BoardFile, FileStamp, Store};
-use crate::Loaded;
 
 /// Un resultado. `match_start` y `match_len` están en unidades UTF-16
 /// dentro de `snippet`, listas para resaltar en Swift/AppKit.
@@ -106,7 +107,8 @@ impl SearchCache {
     pub fn search(
         &mut self,
         store: &Store,
-        live: &HashMap<String, Loaded>,
+        live: impl Fn(&str) -> Option<Arc<CanvasDoc>>,
+        cancelled: impl Fn() -> bool,
         query: &str,
         limit: usize,
     ) -> Vec<SearchHit> {
@@ -142,13 +144,17 @@ impl SearchCache {
             hits.len() == limit
         };
         for file in &files {
+            if cancelled() { return Vec::new(); }
             if collect(file, None, &file.title, &fold(&file.title)) {
                 return hits;
             }
         }
         for file in &files {
-            if let Some(loaded) = live.get(&file.id) {
-                for node in &loaded.board.doc.nodes {
+            if cancelled() { return Vec::new(); }
+            if let Some(doc) = live(&file.id) {
+                self.forget(&file.id);
+                for node in &doc.nodes {
+                    if cancelled() { return Vec::new(); }
                     let text = node.display_text();
                     if !text.is_empty() && collect(file, Some(&node.id), text, &fold(text)) {
                         return hits;
@@ -183,6 +189,7 @@ impl SearchCache {
             }
             if let Some(cached) = self.boards.get(&file.id) {
                 for (id, text, folded) in &cached.cards {
+                    if cancelled() { return Vec::new(); }
                     if collect(file, Some(id), text, folded) {
                         return hits;
                     }

@@ -1,9 +1,46 @@
 import AppKit
 
+/// TextKit informa del intervalo real tras pegar, borrar o deshacer. Conserva
+/// ese intervalo hasta que el editor termina de componer el texto.
+final class EditorStyle: NSObject, NSTextStorageDelegate {
+    private var edited: NSRange?
+
+    func textStorage(_ textStorage: NSTextStorage, didProcessEditing mask: NSTextStorageEditActions,
+                     range editedRange: NSRange, changeInLength delta: Int) {
+        guard mask.contains(.editedCharacters) else { return }
+        // Varias ediciones sin notificación intermedia (p. ej. dictado) pueden
+        // desplazar el intervalo anterior. En ese caso se revisa toda la nota.
+        edited = edited == nil ? editedRange : NSRange(location: 0, length: textStorage.length)
+    }
+
+    func apply(to storage: NSTextStorage?, wholeDocument: Bool = false) {
+        guard let storage else { return }
+        let change = edited
+        edited = nil
+        let ns = storage.mutableString
+        var lines = NSRange(location: 0, length: ns.length)
+        if !wholeDocument, let change, NSMaxRange(change) <= ns.length {
+            // Insertar un salto puede dividir un título en dos líneas.
+            let end = min(ns.length, NSMaxRange(change) + 1)
+            lines = ns.lineRange(for: NSRange(location: change.location, length: end - change.location))
+        }
+        guard lines.length > 0 else { return }
+        storage.beginEditing()
+        storage.setAttributes(CardStyle.editorAttributes, range: lines)
+        ns.enumerateSubstrings(in: lines, options: [.byLines, .substringNotRequired]) { _, range, _, _ in
+            if let level = CardStyle.headingLevel(ns.substring(with: range)) {
+                storage.addAttribute(.font, value: CardStyle.headingFont(level), range: range)
+            }
+        }
+        storage.endEditing()
+    }
+}
+
 /// Contenedor del editor. Su `bounds` se escala con el zoom del lienzo, así el
 /// texto se edita al mismo tamaño con el que se dibuja.
 final class EditorHost: NSView {
     let textView: NSTextView
+    let style = EditorStyle()
 
     init() {
         let storage = NSTextStorage()
@@ -17,6 +54,7 @@ final class EditorHost: NSView {
         // TextKit 1, NSTextView nativo: acentos con teclas muertas, ñ, corrector y dictado.
         textView = NSTextView(frame: NSRect(x: 0, y: 0, width: 200, height: 40), textContainer: container)
         super.init(frame: .zero)
+        storage.delegate = style
         textView.isRichText = false
         textView.importsGraphics = false
         textView.allowsUndo = true
@@ -58,7 +96,7 @@ extension CanvasView: NSTextViewDelegate, NSTextFieldDelegate {
         editorUndo = UndoManager()
         let textView = host.textView
         textView.string = card.text
-        restyleEditor()
+        host.style.apply(to: textView.textStorage, wholeDocument: true)
         textView.typingAttributes = CardStyle.editorAttributes
         if host.superview == nil {
             addSubview(host)
@@ -113,21 +151,6 @@ extension CanvasView: NSTextViewDelegate, NSTextFieldDelegate {
                                                    height: CGFloat.greatestFiniteMagnitude)
     }
 
-    /// Títulos `#` más grandes mientras se escribe (el texto sigue siendo plano).
-    private func restyleEditor() {
-        guard let textView = editorHost?.textView, let storage = textView.textStorage, !textView.hasMarkedText() else { return }
-        let ns = storage.string as NSString
-        let all = NSRange(location: 0, length: ns.length)
-        storage.beginEditing()
-        storage.setAttributes(CardStyle.editorAttributes, range: all)
-        ns.enumerateSubstrings(in: all, options: [.byLines, .substringNotRequired]) { _, range, _, _ in
-            if let level = CardStyle.headingLevel(ns.substring(with: range)) {
-                storage.addAttribute(.font, value: CardStyle.headingFont(level), range: range)
-            }
-        }
-        storage.endEditing()
-    }
-
     private func editorNeededHeight() -> CGFloat {
         guard let textView = editorHost?.textView, let manager = textView.layoutManager,
               let container = textView.textContainer else { return CardStyle.minHeight }
@@ -142,7 +165,7 @@ extension CanvasView: NSTextViewDelegate, NSTextFieldDelegate {
         if textView.hasMarkedText() {
             return // a medio escribir un acento: se guarda al completarlo
         }
-        restyleEditor()
+        editorHost?.style.apply(to: textView.textStorage)
         let text = textView.string
         if model.cards[current.cardId]?.text != text {
             perform(.setText(id: current.cardId, text: text), group: current.group)

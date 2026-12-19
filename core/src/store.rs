@@ -60,6 +60,7 @@ pub enum WriteOutcome {
     Conflict { copy_id: String },
 }
 
+#[derive(Clone)]
 pub struct Store {
     dir: PathBuf,
 }
@@ -144,26 +145,33 @@ impl Store {
         Ok((doc, stamp))
     }
 
-    /// Guarda. Si el archivo cambió desde `expected`, no lo pisa: guarda
-    /// nuestra versión como «Título (conflicto AAAA-MM-DD)».
-    pub fn write(&self, id: &str, doc: &CanvasDoc, expected: Option<&FileStamp>) -> Result<WriteOutcome, NexoError> {
-        let path = self.path(id);
-        if let (Some(expected), Ok(current)) = (expected, FileStamp::of(&path)) {
-            if current != *expected {
-                let copy_id = self.unique_id(&format!("{id} (conflicto {})", today()));
-                self.write_atomic(&self.path(&copy_id), doc.to_json().as_bytes())?;
-                return Ok(WriteOutcome::Conflict { copy_id });
-            }
+    /// El trabajo lento se puede hacer en segundo plano sobre una copia del documento.
+    /// Si cambió la versión de disco, el hilo de la interfaz resolverá el conflicto
+    /// con la edición más reciente, no con la copia que se está escribiendo.
+    pub fn save_if_current(&self, id: &str, doc: &CanvasDoc, expected: Option<&FileStamp>)
+        -> Result<Option<FileStamp>, NexoError>
+    {
+        if expected.is_some() && self.stamp(id).as_ref() != expected {
+            return Ok(None);
         }
-        self.write_atomic(&path, doc.to_json().as_bytes())?;
-        Ok(WriteOutcome::Saved(FileStamp::of(&path)?))
+        self.write_atomic(&self.path(id), doc.to_json().as_bytes(), expected)
+    }
+
+    pub fn write(&self, id: &str, doc: &CanvasDoc, expected: Option<&FileStamp>) -> Result<WriteOutcome, NexoError> {
+        if let Some(stamp) = self.save_if_current(id, doc, expected)? {
+            return Ok(WriteOutcome::Saved(stamp));
+        }
+        let copy_id = self.unique_id(&format!("{id} (conflicto {})", today()));
+        self.write_atomic(&self.path(&copy_id), doc.to_json().as_bytes(), None)?;
+        Ok(WriteOutcome::Conflict { copy_id })
     }
 
     pub fn create(&self, title: &str) -> Result<BoardFile, NexoError> {
         let id = self.unique_id(&sanitize(title));
         let path = self.path(&id);
-        self.write_atomic(&path, CanvasDoc::default().to_json().as_bytes())?;
-        Ok(BoardFile { title: id.clone(), id, stamp: FileStamp::of(&path)? })
+        let stamp = self.write_atomic(&path, CanvasDoc::default().to_json().as_bytes(), None)?
+            .expect("sin versión previa");
+        Ok(BoardFile { title: id.clone(), id, stamp })
     }
 
     pub fn rename(&self, id: &str, title: &str) -> Result<BoardFile, NexoError> {
@@ -212,16 +220,25 @@ impl Store {
             .expect("siempre hay un nombre libre")
     }
 
-    fn write_atomic(&self, path: &Path, bytes: &[u8]) -> Result<(), NexoError> {
+    fn write_atomic(&self, path: &Path, bytes: &[u8], expected: Option<&FileStamp>)
+        -> Result<Option<FileStamp>, NexoError>
+    {
         let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("tablero");
         let tmp = path.with_file_name(format!(".{name}.{:08x}.tmp", fastrand::u32(..)));
-        let result = (|| -> std::io::Result<()> {
+        let result = (|| -> std::io::Result<Option<FileStamp>> {
             let mut file = fs::File::create(&tmp)?;
             file.write_all(bytes)?;
             file.sync_all()?;
-            fs::rename(&tmp, path)
+            let stamp = FileStamp::of(&tmp)?;
+            // Otro editor pudo modificar el original mientras se serializaba
+            // el documento o se sincronizaba el temporal con el disco.
+            if expected.is_some() && FileStamp::of(path).ok().as_ref() != expected {
+                return Ok(None);
+            }
+            fs::rename(&tmp, path)?;
+            Ok(Some(stamp))
         })();
-        if result.is_err() {
+        if !matches!(result, Ok(Some(_))) {
             let _ = fs::remove_file(&tmp);
         }
         Ok(result?)
@@ -297,6 +314,19 @@ mod tests {
         assert_eq!(civil_from_days(0), (1970, 1, 1));
         assert_eq!(civil_from_days(20_800), (2026, 12, 13));
         assert_eq!(civil_from_days(11_016), (2000, 2, 29));
+    }
+
+    #[test]
+    fn stale_writer_discards_its_temporary_file_before_rename() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path().to_path_buf()).unwrap();
+        let stamp = store.stamp(INBOX).unwrap();
+        let path = store.path(INBOX);
+        fs::write(&path, "cambio externo").unwrap();
+        let result = store.write_atomic(&path, b"version local", Some(&stamp)).unwrap();
+        assert!(result.is_none());
+        assert_eq!(fs::read_to_string(&path).unwrap(), "cambio externo");
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
     }
 
     #[test]

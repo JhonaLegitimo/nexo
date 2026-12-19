@@ -90,6 +90,22 @@ fn outside_changes_create_a_conflict_copy() {
 }
 
 #[test]
+fn background_write_defers_conflict_without_discarding_new_edits() {
+    let (dir, core) = open();
+    let id = add(&core, "Bandeja", 0., "Primera");
+    let original = dir.path().join("Bandeja.canvas");
+    fs::write(&original, r#"{"nodes":[],"externo":true}"#).unwrap();
+    assert!(!core.save_pending());
+    assert!(core.has_unsaved());
+    let op = Op::SetText { id, text: "Última".into() };
+    core.apply("Bandeja".into(), op, None).unwrap();
+    let copy = core.flush().pop().unwrap().conflict_copy.unwrap();
+    assert!(fs::read_to_string(original).unwrap().contains("externo"));
+    assert_eq!(core.open_board(copy).unwrap().cards[0].text, "Última");
+    assert_eq!(core.list_boards().unwrap().len(), 2);
+}
+
+#[test]
 fn refresh_picks_up_outside_changes_when_clean() {
     let (dir, core) = open();
     core.open_board("Bandeja".into()).unwrap();

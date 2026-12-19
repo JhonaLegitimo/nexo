@@ -94,7 +94,8 @@ final class PanelController: NSObject, NSWindowDelegate {
         saveViewport()
         Prefs.shared.panelFrame = panel.frame
         panel.orderOut(nil)
-        bridge.flushNow()
+        sidebar?.cancelSearch()
+        bridge.saveInBackground()
         scheduleRelease()
         // Si Nexo estaba delante, el foco vuelve a la app de antes, salvo que
         // quede otra ventana de Nexo abierta (Ajustes).
@@ -227,7 +228,7 @@ final class PanelController: NSObject, NSWindowDelegate {
         }
         canvas.endEditing()
         saveViewport()
-        bridge.flushNow()
+        bridge.saveInBackground()
         do {
             // Un tablero con historial puede seguir en memoria tras liberar la vista.
             let snapshot = try bridge.core.refreshFromDisk(board: id) ?? bridge.core.openBoard(board: id)
@@ -270,6 +271,7 @@ final class PanelController: NSObject, NSWindowDelegate {
         if id == currentBoard {
             canvas?.endEditing()
         }
+        guard !bridge.flushNow().contains(where: { !$0.saved }) else { return }
         do {
             let info = try bridge.core.renameBoard(board: id, title: clean)
             Prefs.shared.moveViewport(from: id, to: info.id)
@@ -292,8 +294,8 @@ final class PanelController: NSObject, NSWindowDelegate {
     func trashBoard(_ id: String) {
         if id == currentBoard {
             canvas?.endEditing()
-            bridge.flushNow()
         }
+        guard !bridge.flushNow().contains(where: { !$0.saved }) else { return }
         do {
             try bridge.core.trashBoard(board: id)
             Prefs.shared.moveViewport(from: id, to: "")

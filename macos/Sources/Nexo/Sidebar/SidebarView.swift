@@ -15,6 +15,9 @@ final class SidebarView: NSView, NSTableViewDataSource, NSTableViewDelegate, NSS
     private var boards: [BoardInfo] = []
     private var hits: [SearchHit] = []
     private(set) var query = ""
+    private enum SearchAction { case selectFirst, openFirst }
+    private var searchAction: SearchAction?
+    private var awaitingHits = false
     private var suppressSelection = false
     private var renaming: String?
 
@@ -221,11 +224,12 @@ final class SidebarView: NSView, NSTableViewDataSource, NSTableViewDelegate, NSS
         guard !text.isEmpty else { return }
         search.stringValue = text
         query = text
-        runSearch()
+        runSearch(immediately: true)
     }
 
     func clearSearch() {
         guard !query.isEmpty || !search.stringValue.isEmpty else { return }
+        cancelSearch()
         search.stringValue = ""
         query = ""
         hits = []
@@ -238,34 +242,70 @@ final class SidebarView: NSView, NSTableViewDataSource, NSTableViewDelegate, NSS
         if searching {
             runSearch()
         } else {
+            cancelSearch()
             hits = []
             reload()
         }
     }
 
-    private func runSearch() {
-        guard let core = controller?.bridge.core else { return }
-        hits = core.search(query: query, limit: 80)
+    func cancelSearch() {
+        controller?.bridge.cancelSearch()
+        awaitingHits = false
+        searchAction = nil
+    }
+
+    private func runSearch(immediately: Bool = false) {
+        guard let controller else { return }
+        awaitingHits = true
+        searchAction = nil
+        displayHits([])
+        controller.bridge.search(query, immediately: immediately) { [weak self] hits in
+            guard let self else { return }
+            self.awaitingHits = false
+            self.displayHits(hits)
+            if let action = self.searchAction, self.search.currentEditor() != nil {
+                self.performSearchAction(action)
+            }
+            self.searchAction = nil
+        }
+    }
+
+    private func displayHits(_ results: [SearchHit]) {
+        hits = results
         suppressSelection = true
         table.reloadData()
         table.deselectAll(nil)
         suppressSelection = false
     }
 
+    private func performSearchAction(_ action: SearchAction) {
+        // Si llega ↩ o ↓ durante la búsqueda, espera a los resultados de esta consulta.
+        if awaitingHits {
+            searchAction = action
+            return
+        }
+        switch action {
+        case .selectFirst:
+            if table.numberOfRows > 0 {
+                window?.makeFirstResponder(table)
+                table.selectRowIndexes(IndexSet(integer: 0), byExtendingSelection: false)
+            }
+        case .openFirst:
+            if searching, let first = hits.first {
+                controller?.open(board: first.board, focusCard: first.card)
+                controller?.focusCanvas()
+            }
+        }
+    }
+
     func control(_ control: NSControl, textView: NSTextView, doCommandBy commandSelector: Selector) -> Bool {
         if control === search {
             switch commandSelector {
             case #selector(NSResponder.moveDown(_:)):
-                if table.numberOfRows > 0 {
-                    window?.makeFirstResponder(table)
-                    table.selectRowIndexes(IndexSet(integer: 0), byExtendingSelection: false)
-                }
+                performSearchAction(.selectFirst)
                 return true
             case #selector(NSResponder.insertNewline(_:)):
-                if searching, let first = hits.first {
-                    controller?.open(board: first.board, focusCard: first.card)
-                    controller?.focusCanvas()
-                }
+                performSearchAction(.openFirst)
                 return true
             case #selector(NSResponder.cancelOperation(_:)):
                 if search.stringValue.isEmpty {

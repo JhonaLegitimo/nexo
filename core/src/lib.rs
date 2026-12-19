@@ -15,6 +15,7 @@ mod store;
 
 use std::collections::HashMap;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 pub use board::{estimate_height, Arrow, BoardDelta, Card, HeightFit, Op};
@@ -76,7 +77,23 @@ struct Inner {
     search: search::SearchCache,
 }
 
+// Límite blando compartido. Se conserva al menos el último paso incluso
+// si una sola operación (por ejemplo, pegar una lista enorme) lo supera.
+const HISTORY_BUDGET: usize = 32 * 1024 * 1024;
+
 impl Inner {
+    fn trim_history(&mut self, budget: usize) {
+        let mut bytes: usize = self.loaded.values().map(|l| l.board.history_bytes()).sum();
+        while bytes > budget {
+            let Some(oldest) = self.loaded.values_mut().filter(|l| l.board.oldest_step().is_some())
+                .min_by_key(|l| l.board.oldest_step()) else { break };
+            if bytes == oldest.board.history_bytes() && oldest.board.history_len() == 1 {
+                break;
+            }
+            bytes -= oldest.board.discard_oldest();
+        }
+    }
+
     fn ensure_loaded(&mut self, id: &str) -> Result<&mut Loaded, NexoError> {
         if !self.loaded.contains_key(id) {
             let (doc, stamp) = self.store.read(id)?;
@@ -131,9 +148,48 @@ impl Inner {
 #[derive(uniffi::Object)]
 pub struct NexoCore {
     inner: Mutex<Inner>,
+    writer: Mutex<()>,
+    search_epoch: AtomicU64,
 }
 
 impl NexoCore {
+    // Los cambios de nombre, la papelera y el cierre esperan al escritor,
+    // pero las ediciones normales solo toman el bloqueo corto del documento.
+    fn writer(&self) -> MutexGuard<'_, ()> {
+        self.writer.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn save_snapshots(&self, write: impl Fn(&Store, &str, &canvas::CanvasDoc, Option<&FileStamp>)
+        -> Result<Option<FileStamp>, NexoError>) -> bool
+    {
+        let _writer = self.writer();
+        let (store, dirty) = {
+            let inner = self.lock();
+            let ids: Vec<_> = inner.loaded.iter().filter(|(_, l)| l.board.dirty)
+                .map(|(id, _)| id.clone()).collect();
+            (inner.store.clone(), ids)
+        };
+        let mut ok = true;
+        for id in dirty {
+            let (doc, stamp, revision) = {
+                let inner = self.lock();
+                let Some(l) = inner.loaded.get(&id) else { continue };
+                (l.board.doc.clone(), l.stamp, l.board.revision)
+            };
+            match write(&store, &id, &doc, stamp.as_ref()) {
+                Ok(Some(new_stamp)) => {
+                    if let Some(l) = self.lock().loaded.get_mut(&id) {
+                        l.stamp = Some(new_stamp);
+                        // Una edición durante la escritura requiere otro guardado.
+                        l.board.dirty = l.board.revision != revision;
+                    }
+                }
+                Ok(None) | Err(_) => ok = false,
+            }
+        }
+        ok
+    }
+
     fn lock(&self) -> MutexGuard<'_, Inner> {
         self.inner.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
     }
@@ -146,6 +202,8 @@ impl NexoCore {
     pub fn new(data_dir: String) -> Result<Arc<Self>, NexoError> {
         let store = Store::open(PathBuf::from(data_dir))?;
         Ok(Arc::new(NexoCore {
+            writer: Mutex::new(()),
+            search_epoch: AtomicU64::new(0),
             inner: Mutex::new(Inner { store, loaded: HashMap::new(), search: Default::default() }),
         }))
     }
@@ -160,10 +218,12 @@ impl NexoCore {
     }
 
     pub fn create_board(&self, title: String) -> Result<BoardInfo, NexoError> {
+        let _writer = self.writer();
         Ok(self.lock().store.create(&title)?.info())
     }
 
     pub fn rename_board(&self, board: String, title: String) -> Result<BoardInfo, NexoError> {
+        let _writer = self.writer();
         let mut inner = self.lock();
         inner.flush_one(&board);
         let file = inner.store.rename(&board, &title)?;
@@ -177,6 +237,7 @@ impl NexoCore {
 
     /// Mueve el tablero a la papelera de la carpeta (`.papelera/`).
     pub fn trash_board(&self, board: String) -> Result<(), NexoError> {
+        let _writer = self.writer();
         let mut inner = self.lock();
         inner.loaded.remove(&board);
         inner.search.forget(&board);
@@ -191,6 +252,7 @@ impl NexoCore {
 
     /// Guarda y suelta el tablero de la memoria.
     pub fn close_board(&self, board: String) -> Option<SaveReport> {
+        let _writer = self.writer();
         let mut inner = self.lock();
         let report = inner.flush_one(&board);
         if report.as_ref().is_none_or(|r| r.saved) {
@@ -203,6 +265,7 @@ impl NexoCore {
     /// de solo lectura. Conserva los cambios pendientes y el historial vivo.
     pub fn trim_memory(&self) {
         let mut inner = self.lock();
+        self.cancel_search();
         inner.search = Default::default();
         inner.loaded.retain(|_, loaded| {
             let board = &loaded.board;
@@ -213,7 +276,9 @@ impl NexoCore {
     /// Aplica una operación. Las que comparten `group` se deshacen juntas.
     pub fn apply(&self, board: String, op: Op, group: Option<String>) -> Result<BoardDelta, NexoError> {
         let mut inner = self.lock();
-        inner.ensure_loaded(&board)?.board.apply(op, group)
+        let delta = inner.ensure_loaded(&board)?.board.apply(op, group)?;
+        inner.trim_history(HISTORY_BUDGET);
+        Ok(delta)
     }
 
     /// Ajusta alturas al contenido medido por la interfaz (sin deshacer).
@@ -240,15 +305,38 @@ impl NexoCore {
         self.lock().loaded.get(&board).is_some_and(|l| l.board.can_redo())
     }
 
-    /// Busca en todos los tableros, sin acentos ni mayúsculas.
+    pub fn cancel_search(&self) {
+        self.search_epoch.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// La lectura de disco y la búsqueda no bloquean las ediciones. Para
+    /// cada tablero abierto se comparte la versión con los cambios pendientes.
     pub fn search(&self, query: String, limit: u32) -> Vec<SearchHit> {
-        let mut guard = self.lock();
-        let inner = &mut *guard;
-        inner.search.search(&inner.store, &inner.loaded, &query, limit.max(1) as usize)
+        let epoch = self.search_epoch.load(Ordering::Relaxed);
+        let cancelled = || self.search_epoch.load(Ordering::Relaxed) != epoch;
+        let (store, mut cache) = {
+            let mut inner = self.lock();
+            (inner.store.clone(), std::mem::take(&mut inner.search))
+        };
+        let live = |id: &str| self.lock().loaded.get(id).map(|l| Arc::clone(&l.board.doc));
+        let hits = cache.search(&store, live, cancelled, &query, limit.max(1) as usize);
+        let mut inner = self.lock();
+        if cancelled() {
+            return Vec::new();
+        }
+        inner.search = cache;
+        hits
+    }
+
+    /// Guarda las versiones pendientes en la cola de escritura. Devuelve false
+    /// si la interfaz debe resolver un conflicto o mostrar un error con flush().
+    pub fn save_pending(&self) -> bool {
+        self.save_snapshots(Store::save_if_current)
     }
 
     /// Guarda todo lo pendiente.
     pub fn flush(&self) -> Vec<SaveReport> {
+        let _writer = self.writer();
         let mut inner = self.lock();
         let dirty: Vec<String> = inner
             .loaded
@@ -278,5 +366,50 @@ impl NexoCore {
         inner.loaded.insert(board.clone(), Loaded { board: Board::new(doc), stamp: Some(stamp) });
         inner.search.forget(&board);
         Ok(Some(inner.snapshot(&board)?))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn edits_during_a_write_remain_dirty_with_the_new_stamp() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().display().to_string();
+        let core = NexoCore::new(path.clone()).unwrap();
+        let board = "Bandeja".to_string();
+        let op = Op::PasteList { text: "Primera".into(), x: 0., y: 0. };
+        let delta = core.apply(board.clone(), op, None).unwrap();
+        let id = delta.created[0].clone();
+        assert!(core.save_snapshots(|store, name, doc, stamp| {
+            // Si el escritor mantuviera el bloqueo de edición, esto no avanzaría.
+            core.apply(name.into(), Op::SetText { id: id.clone(), text: "Final".into() }, None).unwrap();
+            store.save_if_current(name, doc, stamp)
+        }));
+        let read = || NexoCore::new(path.clone()).unwrap().open_board(board.clone()).unwrap();
+        assert_eq!(read().cards[0].text, "Primera");
+        assert!(core.has_unsaved());
+        assert!(core.save_pending());
+        assert!(!core.has_unsaved());
+        assert_eq!(read().cards[0].text, "Final");
+        assert_eq!(core.list_boards().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn budget_is_shared_and_never_discards_unsaved_documents() {
+        let dir = tempfile::tempdir().unwrap();
+        let core = NexoCore::new(dir.path().display().to_string()).unwrap();
+        let other = core.create_board("Otra".into()).unwrap().id;
+        for id in ["Bandeja", &other] {
+            core.apply(id.into(), Op::AddCard {
+                x: 0., y: 0., width: 260., height: 40., text: "pendiente".into(), color: None,
+            }, None).unwrap();
+        }
+        core.lock().trim_history(1);
+        assert!(!core.can_undo("Bandeja".into()));
+        assert!(core.can_undo(other));
+        assert_eq!(core.open_board("Bandeja".into()).unwrap().cards[0].text, "pendiente");
+        assert_eq!(core.flush().len(), 2);
     }
 }

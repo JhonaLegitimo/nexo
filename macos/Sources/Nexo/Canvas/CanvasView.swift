@@ -34,7 +34,6 @@ final class CanvasView: NSView {
     var hoverCard: String?
     var drag: CanvasDrag = .none
     var layouts: [String: CardLayout] = [:]
-    private var labelSizes: [String: CGSize] = [:]
     var flashCard: String?
     var flashTimer: Timer?
     var animation: (offsets: [String: CGVector], start: CFTimeInterval, duration: CFTimeInterval)?
@@ -78,7 +77,6 @@ final class CanvasView: NSView {
         endEditing()
         model = BoardModel(snapshot)
         layouts.removeAll()
-        labelSizes.removeAll()
         selectedCards.removeAll()
         selectedArrows.removeAll()
         anchorCard = nil
@@ -102,7 +100,6 @@ final class CanvasView: NSView {
         endEditing()
         model = BoardModel(snapshot)
         layouts.removeAll()
-        labelSizes.removeAll()
         selectedCards = selectedCards.filter { model?.cards[$0] != nil }
         selectedArrows = selectedArrows.filter { model?.arrows[$0] != nil }
         needsDisplay = true
@@ -127,7 +124,6 @@ final class CanvasView: NSView {
         finishInteraction()
         model = nil
         layouts.removeAll()
-        labelSizes.removeAll()
         selectedCards.removeAll()
         selectedArrows.removeAll()
         needsDisplay = true
@@ -291,15 +287,20 @@ final class CanvasView: NSView {
 
     func absorb(_ delta: BoardDelta) {
         guard let model else { return }
+        // Mover, ordenar y cambiar de color conservan el texto. No reconstruyas
+        // maquetas expulsadas de la caché en cada evento de arrastre.
+        let toFit = delta.cards.compactMap { card -> String? in
+            guard card.kind == "text" else { return nil }
+            guard let old = model.cards[card.id], old.kind == card.kind,
+                  old.width == card.width, old.text == card.text else { return card.id }
+            // Una tarjeta importada puede traer otra altura. Si ya se dibujó,
+            // aprovecha la medida disponible sin maquetar las que no se ven.
+            if let layout = layouts[card.id], abs(layout.fitHeight - card.height) >= 1 { return card.id }
+            return nil
+        }
         model.apply(delta)
         for id in delta.removedCards {
             layouts[id] = nil
-        }
-        for arrow in delta.arrows {
-            labelSizes[arrow.id] = nil
-        }
-        for id in delta.removedArrows {
-            labelSizes[id] = nil
         }
         if !delta.removedCards.isEmpty || !delta.removedArrows.isEmpty {
             selectedCards = selectedCards.filter { model.cards[$0] != nil }
@@ -308,7 +309,7 @@ final class CanvasView: NSView {
                 hoverCard = nil
             }
         }
-        fitHeights(delta.cards.map(\.id))
+        fitHeights(toFit)
         bridge.scheduleSave()
         needsDisplay = true
     }
@@ -352,25 +353,28 @@ final class CanvasView: NSView {
 
         let margin = max(40, 8 / scale)
         let visible = worldRect(dirty).insetBy(dx: -margin, dy: -margin)
+        // Durante la animación la geometría en pantalla difiere del destino.
+        let cardIDs = animation == nil ? model.cardIDs(in: visible) : model.order
+        let arrowIDs = animation == nil ? model.arrowIDs(in: visible) : model.arrowOrder
         ctx.saveGState()
         ctx.scaleBy(x: scale, y: scale)
         ctx.translateBy(x: -origin.x, y: -origin.y)
 
-        for id in model.order {
+        for id in cardIDs {
             guard let card = model.cards[id], card.kind == "group" else { continue }
             let r = displayRect(card)
             if r.intersects(visible) {
                 drawGroup(card, r, dark: dark)
             }
         }
-        for id in model.arrowOrder {
+        for id in arrowIDs {
             if let arrow = model.arrows[id] {
                 drawArrow(arrow, visible: visible, dark: dark)
             }
         }
         drawConnectionDraft(dark: dark)
         var drawn = 0
-        for id in model.order {
+        for id in cardIDs {
             guard let card = model.cards[id], card.kind != "group" else { continue }
             let r = displayRect(card)
             if r.intersects(visible) {
@@ -383,7 +387,7 @@ final class CanvasView: NSView {
         if dirty == bounds, layouts.count > max(256, drawn * 2) {
             layouts = layouts.filter { displayRect($0.key).intersects(visible) }
         }
-        for id in model.arrowOrder {
+        for id in arrowIDs {
             if let arrow = model.arrows[id] {
                 drawLabel(arrow, visible: visible, dark: dark)
             }
@@ -561,20 +565,11 @@ final class CanvasView: NSView {
     }
 
     func labelRect(for arrow: Arrow) -> CGRect? {
-        guard let label = arrow.label, !label.isEmpty, let curve = curve(for: arrow) else { return nil }
-        let size: CGSize
-        if let cached = labelSizes[arrow.id] {
-            size = cached
-        } else {
-            size = NSAttributedString(string: label, attributes: [.font: CanvasView.labelFont]).size()
-            labelSizes[arrow.id] = size
-        }
-        let mid = curve.point(0.5)
-        return CGRect(x: mid.x - size.width / 2 - 7, y: mid.y - size.height / 2 - 3,
-                      width: size.width + 14, height: size.height + 6)
+        guard arrow.label?.isEmpty == false, let curve = curve(for: arrow) else { return nil }
+        return model?.labelRect(for: arrow, on: curve)
     }
 
-    static let labelFont = NSFont.systemFont(ofSize: 12, weight: .medium)
+    static let labelFont = BoardModel.labelFont
 
     private func drawLabel(_ arrow: Arrow, visible: CGRect, dark: Bool) {
         guard labelArrow != arrow.id, let label = arrow.label, let r = labelRect(for: arrow), r.intersects(visible) else { return }

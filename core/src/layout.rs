@@ -66,10 +66,15 @@ pub fn layered(nodes: &[LNode], edges: &[(usize, usize)]) -> Vec<(f64, f64)> {
     let origin_x = nodes.iter().map(|n| n.x).fold(f64::INFINITY, f64::min);
     let origin_y = nodes.iter().map(|n| n.y).fold(f64::INFINITY, f64::min);
 
+    // Cada grupo solo necesita sus propias flechas. Mantén el orden de entrada.
+    let mut by_component = vec![Vec::new(); n];
+    for (a, b) in edges {
+        by_component[uf.find(a)].push((a, b));
+    }
     let mut out = vec![(0.0, 0.0); n];
     let mut cursor_y = origin_y;
     for group in &connected {
-        let local = layout_component(group, nodes, &edges);
+        let local = layout_component(group, nodes, &by_component[uf.find(group[0])]);
         let mut bottom: f64 = 0.0;
         for (k, &g) in group.iter().enumerate() {
             let (x, y) = local[k];
@@ -182,22 +187,17 @@ fn layout_component(group: &[usize], nodes: &[LNode], edges: &[(usize, usize)]) 
 
     // 3. Orden dentro de cada capa: baricentro, varias pasadas.
     let mut pos = vec![0.0f64; m];
-    let refresh = |layers: &Vec<Vec<usize>>, pos: &mut Vec<f64>| {
-        for l in layers {
-            for (i, &v) in l.iter().enumerate() {
-                pos[v] = i as f64;
-            }
+    for l in &layers {
+        for (i, &v) in l.iter().enumerate() {
+            pos[v] = i as f64;
         }
-    };
-    refresh(&layers, &mut pos);
+    }
     for _ in 0..4 {
-        for l in 1..num_layers {
-            sort_by_barycenter(&mut layers[l], &pred, &pos);
-            refresh(&layers, &mut pos);
+        for l in layers.iter_mut().skip(1) {
+            sort_by_barycenter(l, &pred, &mut pos);
         }
-        for l in (0..num_layers.saturating_sub(1)).rev() {
-            sort_by_barycenter(&mut layers[l], &succ, &pos);
-            refresh(&layers, &mut pos);
+        for l in layers.iter_mut().rev().skip(1) {
+            sort_by_barycenter(l, &succ, &mut pos);
         }
     }
 
@@ -248,7 +248,10 @@ fn layout_component(group: &[usize], nodes: &[LNode], edges: &[(usize, usize)]) 
     (0..m).map(|v| (layer_x[layer[v]], ys[v] - min_y)).collect()
 }
 
-fn sort_by_barycenter(layer: &mut [usize], neighbours: &[Vec<usize>], pos: &[f64]) {
+fn sort_by_barycenter(layer: &mut [usize], neighbours: &[Vec<usize>], pos: &mut [f64]) {
+    if layer.len() < 2 {
+        return;
+    }
     let key = |v: usize| -> f64 {
         let ns = &neighbours[v];
         if ns.is_empty() {
@@ -259,8 +262,10 @@ fn sort_by_barycenter(layer: &mut [usize], neighbours: &[Vec<usize>], pos: &[f64
     };
     let mut keyed: Vec<(f64, usize)> = layer.iter().map(|&v| (key(v), v)).collect();
     keyed.sort_by(|a, b| a.0.total_cmp(&b.0));
-    for (slot, (_, v)) in layer.iter_mut().zip(keyed) {
+    // Solo esta capa ha cambiado de orden.
+    for (i, (slot, (_, v))) in layer.iter_mut().zip(keyed).enumerate() {
         *slot = v;
+        pos[v] = i as f64;
     }
 }
 

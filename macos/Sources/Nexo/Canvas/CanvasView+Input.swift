@@ -5,10 +5,17 @@ import Carbon.HIToolbox
 extension CanvasView {
     // MARK: Qué hay bajo el puntero
 
-    func cardHit(_ w: CGPoint, margin: CGFloat = 0) -> String? {
+    private func nearbyCards(_ w: CGPoint, margin: CGFloat) -> [String] {
+        guard let model else { return [] }
+        let area = CGRect(origin: w, size: .zero).insetBy(dx: -margin, dy: -margin)
+        return animation == nil ? model.cardIDs(in: area) : model.order
+    }
+
+    func cardHit(_ w: CGPoint, margin: CGFloat = 0, candidates: [String]? = nil) -> String? {
         guard let model else { return nil }
         var group: String?
-        for id in model.order.reversed() {
+        let ids = candidates ?? nearbyCards(w, margin: margin)
+        for id in ids.reversed() {
             guard let card = model.cards[id] else { continue }
             let r = displayRect(card)
             if card.kind == "group" {
@@ -28,7 +35,9 @@ extension CanvasView {
     func arrowHit(_ w: CGPoint) -> String? {
         guard let model else { return nil }
         let tolerance = 7 / scale
-        for id in model.arrowOrder.reversed() {
+        let area = CGRect(origin: w, size: .zero).insetBy(dx: -tolerance, dy: -tolerance)
+        let ids = animation == nil ? model.arrowIDs(in: area) : model.arrowOrder
+        for id in ids.reversed() {
             guard let arrow = model.arrows[id] else { continue }
             if let label = labelRect(for: arrow), label.contains(w) {
                 return id
@@ -92,14 +101,16 @@ extension CanvasView {
 
     override func mouseMoved(with event: NSEvent) {
         let (v, w) = locate(event)
-        updateHover(w)
-        updateCursor(v, w)
+        let candidates = nearbyCards(w, margin: 10 / scale)
+        updateHover(w, candidates: candidates)
+        updateCursor(v, w, candidates: candidates)
     }
 
     /// La tarjeta bajo el ratón muestra sus asas para conectar.
-    func updateHover(_ w: CGPoint) {
+    func updateHover(_ w: CGPoint, candidates: [String]? = nil) {
         var hover: String?
-        if session == nil, case .none = drag, let id = cardHit(w, margin: 10 / scale), model?.cards[id]?.kind != "group" {
+        if session == nil, case .none = drag, let id = cardHit(w, margin: 10 / scale, candidates: candidates),
+           model?.cards[id]?.kind != "group" {
             hover = id
         }
         setHover(hover)
@@ -120,7 +131,7 @@ extension CanvasView {
         setHover(nil)
     }
 
-    func updateCursor(_ v: CGPoint, _ w: CGPoint) {
+    func updateCursor(_ v: CGPoint, _ w: CGPoint, candidates: [String]? = nil) {
         if let host = editorHost, host.superview != nil, host.frame.contains(v) { return }
         if let field = labelField, field.superview != nil, field.frame.contains(v) { return }
         if spaceDown {
@@ -129,7 +140,7 @@ extension CanvasView {
             NSCursor.resizeLeftRight.set()
         } else if handleHit(v) != nil {
             NSCursor.crosshair.set()
-        } else if let id = cardHit(w), checkboxHit(id, w) != nil {
+        } else if let id = cardHit(w, candidates: candidates), checkboxHit(id, w) != nil {
             NSCursor.pointingHand.set()
         } else {
             NSCursor.arrow.set()
@@ -223,7 +234,9 @@ extension CanvasView {
             let rect = CGRect(corner: start, w)
             var picked = base
             if let model {
-                for (id, card) in model.cards where card.kind != "group" {
+                let ids = animation == nil ? model.cardIDs(in: rect) : model.order
+                for id in ids {
+                    guard let card = model.cards[id], card.kind != "group" else { continue }
                     if displayRect(card).intersects(rect) {
                         picked.insert(id)
                     }

@@ -22,7 +22,8 @@ Requisitos: macOS 14 o posterior, Rust (`cargo`) y las Command Line Tools de App
 
 Después de cambiar el código, vuelve a correr `./scripts/build.sh` antes de `install.sh`.
 
-Después de compilar, puedes comprobar el núcleo y los gestos de la esquina.
+Después de compilar, puedes comprobar el núcleo, el lienzo, la edición de texto,
+las tareas en segundo plano y los gestos de la esquina.
 
 ```bash
 cargo test -p nexo-core
@@ -84,7 +85,9 @@ El menú ⋯ del panel tiene la lista completa de atajos.
 ## Dónde se guardan las notas
 
 - Cada tablero es `~/Nexo/<título>.canvas`; la carpeta se cambia en Ajustes.
-- Se guarda solo, medio segundo después de cada cambio, al ocultar el panel y al salir.
+- El guardado automático empieza en segundo plano medio segundo después del último
+  cambio o al ocultar el panel. Al salir o cambiar de carpeta se espera al guardado
+  de la última edición.
 - Lo que eliminas va a `~/Nexo/.papelera/`.
 - Si editas un tablero en otra app (Obsidian) mientras Nexo tiene cambios sin guardar,
   tu versión se guarda aparte como «Título (conflicto fecha).canvas» y Nexo te avisa.
@@ -127,6 +130,22 @@ y el historial de deshacer del tablero. Con el puntero quieto, la esquina espera
 el primer movimiento sin mantener un temporizador activo. Mientras el puntero se
 mueve, lo comprueba cada 160 ms en segundo plano y acelera al entrar en la esquina.
 El detector se suspende al apagar las pantallas o desactivarlo en Ajustes.
+
+### Tableros grandes
+
+El historial conserva hasta 300 pasos por tablero. Al borrar o traer al frente,
+Nexo guarda las posiciones de los elementos afectados. Al mover y ordenar,
+guarda las coordenadas.
+Los historiales de deshacer y rehacer comparten un presupuesto estimado de 32 MiB.
+Al superarlo se descartan pasos antiguos de deshacer o los más lejanos de rehacer.
+Se conserva al menos un paso, incluso si él solo supera el presupuesto. Los cambios
+pendientes de guardar se conservan aunque se recorte el historial.
+
+Con 256 tarjetas y flechas en total, el lienzo empieza a usar una cuadrícula para
+localizar los elementos visibles y los que están bajo el puntero. Al arrastrar se
+reutilizan las medidas del texto. El editor aplica el formato a las líneas afectadas.
+La búsqueda espera 100 ms al escribir, descarta las consultas anteriores e incluye
+los cambios pendientes. Al reconstruir el panel vuelve a buscar sin esa espera.
 
 ### Puertos de la esquina activa
 

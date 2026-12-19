@@ -6,6 +6,8 @@
 //! arrastrar) se funden en un único paso de deshacer.
 
 use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
 
 use crate::canvas::{new_id, unique_id, CanvasDoc, Edge, EndKind, Node, Side};
 use crate::geometry::{best_sides, Rect};
@@ -56,6 +58,8 @@ pub struct BoardDelta {
     pub removed_arrows: Vec<String>,
     /// Orden completo (de abajo arriba) de las tarjetas, solo si cambió.
     pub order: Option<Vec<String>>,
+    /// Posición de las flechas que se reinsertan al deshacer un borrado.
+    pub arrow_order: Option<Vec<String>>,
     /// Tarjetas creadas por la operación.
     pub created: Vec<String>,
 }
@@ -95,12 +99,24 @@ pub enum Op {
 }
 
 type Change<T> = (String, Option<T>, Option<T>);
-// Solo hace falta el orden completo al borrar o reordenar. Las altas se
-// añaden al final en el mismo orden en que aparecen en el parche.
-type Order = Option<(Vec<String>, Vec<String>)>;
+// Solo los elementos retirados o recolocados. El resto conserva su orden relativo.
+type Slots = Vec<(usize, String)>;
+type Order = Option<(Slots, Slots)>;
+
+/// Durante un desplazamiento el orden no cambia. Los índices son válidos al
+/// deshacer en orden inverso, incluso si luego se borran o reordenan tarjetas.
+#[derive(Debug, Clone)]
+struct Movement {
+    index: usize,
+    from: (f64, f64),
+    to: (f64, f64),
+}
 
 #[derive(Debug, Clone, Default)]
 struct Patch {
+    moves: Vec<Movement>,
+    sequence: u64,
+    bytes: usize,
     nodes: Vec<Change<Node>>,
     node_order: Order,
     edges: Vec<Change<Edge>>,
@@ -109,10 +125,90 @@ struct Patch {
 
 impl Patch {
     fn is_empty(&self) -> bool {
-        self.nodes.is_empty()
+        self.moves.is_empty() && self.nodes.is_empty()
             && self.edges.is_empty()
             && self.node_order.is_none()
             && self.edge_order.is_none()
+    }
+
+    /// Estimación de las reservas de los parches, incluidas las cadenas de
+    /// texto y los datos que llegaron de otros editores de JSON Canvas.
+    fn estimated_bytes(&self) -> usize {
+        fn vector<T>(v: &Vec<T>) -> usize {
+            v.capacity() * size_of::<T>()
+        }
+        fn extra(map: &serde_json::Map<String, serde_json::Value>) -> usize {
+            map.iter().map(|(k, v)| k.capacity() + size_of_val(v) + payload(v)).sum()
+        }
+        fn payload(value: &serde_json::Value) -> usize {
+            use serde_json::Value;
+            match value {
+                Value::String(s) => s.capacity(),
+                Value::Array(a) => vector(a) + a.iter().map(payload).sum::<usize>(),
+                Value::Object(o) => extra(o),
+                _ => 0,
+            }
+        }
+        fn strings(fields: &[&Option<String>]) -> usize {
+            fields.iter().filter_map(|s| s.as_ref()).map(String::capacity).sum()
+        }
+        let mut bytes = size_of::<Self>() + vector(&self.moves) + vector(&self.nodes) + vector(&self.edges);
+        for (id, a, b) in &self.nodes {
+            bytes += id.capacity();
+            for n in a.iter().chain(b) {
+                bytes += n.id.capacity() + n.kind.capacity() + extra(&n.extra)
+                    + strings(&[&n.color, &n.text, &n.file, &n.url, &n.label]);
+            }
+        }
+        for (id, a, b) in &self.edges {
+            bytes += id.capacity();
+            for e in a.iter().chain(b) {
+                bytes += e.id.capacity() + e.from_node.capacity() + e.to_node.capacity()
+                    + extra(&e.extra) + strings(&[&e.color, &e.label]);
+            }
+        }
+        for (a, b) in self.node_order.iter().chain(&self.edge_order) {
+            bytes += vector(a) + vector(b) + a.iter().chain(b).map(|(_, id)| id.capacity()).sum::<usize>();
+        }
+        bytes
+    }
+
+    fn move_to(&mut self, index: usize, n: &mut Node, x: f64, y: f64) {
+        let to = (x.round(), y.round());
+        let from = (n.x, n.y);
+        if from != to {
+            self.moves.push(Movement { index, from, to });
+            (n.x, n.y) = to;
+        }
+    }
+
+    // Un grupo que combina desplazamientos con altas, bajas u otras ediciones
+    // necesita identificadores estables. Solo en ese caso materializa los nodos.
+    fn expand_moves(&mut self, nodes: &[Node]) {
+        for m in std::mem::take(&mut self.moves) {
+            let n = &nodes[m.index];
+            let mut before = n.clone();
+            (before.x, before.y) = m.from;
+            self.nodes.push((n.id.clone(), Some(before), Some(n.clone())));
+        }
+    }
+
+    fn merge_moves(&mut self, next: Vec<Movement>) {
+        if self.moves.iter().map(|m| m.index).eq(next.iter().map(|m| m.index)) {
+            for (prev, m) in self.moves.iter_mut().zip(next) {
+                prev.to = m.to;
+            }
+        } else {
+            let indices: HashMap<_, _> = self.moves.iter().enumerate().map(|(i, m)| (m.index, i)).collect();
+            for m in next {
+                if let Some(&i) = indices.get(&m.index) {
+                    self.moves[i].to = m.to;
+                } else {
+                    self.moves.push(m);
+                }
+            }
+        }
+        self.moves.retain(|m| m.from != m.to);
     }
 
     /// Quita lo que terminó igual que empezó (p. ej. crear y borrar).
@@ -161,16 +257,36 @@ fn delete<T: Keyed + Clone>(
     changes: &mut Vec<Change<T>>,
     remove: impl Fn(&T) -> bool,
 ) -> Order {
-    let before = keys(items);
+    let mut removed = Vec::new();
+    let mut index = 0;
     items.retain(|item| {
-        if remove(item) {
+        let keep = !remove(item);
+        if !keep {
+            removed.push((index, item.key().to_owned()));
             changes.push((item.key().to_owned(), Some(item.clone()), None));
-            false
-        } else {
-            true
         }
+        index += 1;
+        keep
     });
-    (items.len() != before.len()).then(|| (before, keys(items)))
+    (!removed.is_empty()).then_some((removed, Vec::new()))
+}
+
+// Las posiciones de destino están ordenadas. Reconstruir en una pasada
+// evita desplazar el vector una vez por cada tarjeta de una selección.
+fn place_ids(mut ids: Vec<String>, from: &Slots, to: &Slots) -> Vec<String> {
+    let take: HashSet<_> = from.iter().map(|(_, id)| id.as_str()).collect();
+    ids.retain(|id| !take.contains(id.as_str()));
+    if to.is_empty() {
+        return ids;
+    }
+    let mut result = Vec::with_capacity(ids.len() + to.len());
+    let mut stable = ids.into_iter();
+    for (index, id) in to {
+        result.extend(stable.by_ref().take(index - result.len()));
+        result.push(id.clone());
+    }
+    result.extend(stable);
+    result
 }
 
 fn restore_items<T: Keyed + Clone>(items: &mut Vec<T>, changes: &[Change<T>], order: &Order, backward: bool) {
@@ -210,6 +326,8 @@ fn restore_items<T: Keyed + Clone>(items: &mut Vec<T>, changes: &[Change<T>], or
         }
         return;
     };
+    let (from, to) = if backward { (new_order, old_order) } else { (old_order, new_order) };
+    let wanted = place_ids(keys(items), from, to);
     let mut map: HashMap<String, T> = items.drain(..).map(|t| (t.key().to_owned(), t)).collect();
     for (id, before, after) in changes {
         match if backward { before } else { after } {
@@ -221,8 +339,7 @@ fn restore_items<T: Keyed + Clone>(items: &mut Vec<T>, changes: &[Change<T>], or
             }
         }
     }
-    let wanted = if backward { old_order } else { new_order };
-    for id in wanted {
+    for id in &wanted {
         if let Some(value) = map.remove(id) {
             items.push(value);
         }
@@ -247,33 +364,53 @@ fn merge_changes<T>(prev: &mut Vec<Change<T>>, next: Vec<Change<T>>) {
     }
 }
 
-fn merge_order<T>(prev: &mut Order, next: Order, earlier: &[Change<T>], later: &[Change<T>]) {
-    match (prev.as_mut(), next) {
-        (Some(p), Some(n)) => p.1 = n.1,
-        (Some(p), None) => {
-            p.1.extend(later.iter().filter(|c| c.1.is_none()).map(|c| c.0.clone()));
-        }
-        (None, Some(mut n)) => {
-            // El grupo empezó con altas: reconstruye el orden previo a ellas.
-            let added = earlier.iter().filter(|c| c.1.is_none()).count();
-            n.0.truncate(n.0.len() - added);
-            *prev = Some(n);
-        }
-        (None, None) => {}
+// Solo los grupos que mezclan cambios de orden con otros cambios
+// estructurales requieren reconstruir temporalmente el orden inicial.
+fn merge_order<T: Keyed>(items: &[T], prev: &mut Order, next: Order, earlier: &[Change<T>], later: &[Change<T>]) {
+    if next.is_none() && (prev.is_none() || !later.iter().any(|c| c.1.is_none())) {
+        return;
     }
+    let mut touched = HashSet::new();
+    let mut initial = keys(items);
+    for (order, changes) in [(&next, later), (&*prev, earlier)] {
+        if let Some((before, after)) = order {
+            touched.extend(before.iter().chain(after).map(|(_, id)| id.as_str()));
+            initial = place_ids(initial, after, before);
+        } else {
+            let added = changes.iter().filter(|c| c.1.is_none()).map(|c| c.0.as_str());
+            initial.truncate(initial.len() - added.clone().count());
+            touched.extend(added);
+        }
+    }
+    let before = initial.into_iter().enumerate().filter(|(_, id)| touched.contains(id.as_str())).collect();
+    let after = items.iter().enumerate().filter(|(_, n)| touched.contains(n.key()))
+        .map(|(i, n)| (i, n.key().to_owned())).collect();
+    *prev = Some((before, after));
 }
 
 pub struct Board {
-    pub doc: CanvasDoc,
+    pub doc: Arc<CanvasDoc>,
     undo: Vec<Patch>,
     redo: Vec<Patch>,
     open_group: Option<String>,
     pub dirty: bool,
+    pub revision: u64,
 }
 
 impl Board {
     pub fn new(doc: CanvasDoc) -> Board {
-        Board { doc, undo: Vec::new(), redo: Vec::new(), open_group: None, dirty: false }
+        Board { doc: Arc::new(doc), undo: Vec::new(), redo: Vec::new(), open_group: None, dirty: false, revision: 0 }
+    }
+
+    /// Guardado y búsqueda comparten una instantánea de solo lectura. El
+    /// documento se copia únicamente si llega una edición mientras se usa.
+    fn doc_mut(&mut self) -> &mut CanvasDoc {
+        Arc::make_mut(&mut self.doc)
+    }
+
+    fn changed(&mut self) {
+        self.dirty = true;
+        self.revision = self.revision.wrapping_add(1);
     }
 
     pub fn can_undo(&self) -> bool {
@@ -282,6 +419,24 @@ impl Board {
 
     pub fn can_redo(&self) -> bool {
         !self.redo.is_empty()
+    }
+
+    pub fn history_len(&self) -> usize {
+        self.undo.len() + self.redo.len()
+    }
+
+    pub fn history_bytes(&self) -> usize {
+        self.undo.iter().chain(&self.redo).map(|p| p.bytes).sum()
+    }
+
+    pub fn oldest_step(&self) -> Option<u64> {
+        self.undo.first().or_else(|| self.redo.first()).map(|p| p.sequence)
+    }
+
+    /// Recorta desde el extremo lejano, sin romper la secuencia de rehacer.
+    pub fn discard_oldest(&mut self) -> usize {
+        let stack = if self.undo.is_empty() { &mut self.redo } else { &mut self.undo };
+        stack.remove(0).bytes
     }
 
     pub fn cards(&self) -> Vec<Card> {
@@ -298,6 +453,14 @@ impl Board {
     }
 
     pub fn apply(&mut self, op: Op, group: Option<String>) -> Result<BoardDelta, NexoError> {
+        if group.is_some() && group == self.open_group && !matches!(op, Op::Move { .. } | Op::Arrange { .. }) {
+            if let Some(prev) = self.undo.last_mut() {
+                if !prev.moves.is_empty() {
+                    prev.expand_moves(&self.doc.nodes);
+                    prev.bytes = prev.estimated_bytes();
+                }
+            }
+        }
         let mut patch = Patch::default();
         let nodes = self.doc.nodes.len();
         let edges = self.doc.edges.len();
@@ -332,7 +495,7 @@ impl Board {
             }
             _ => {
                 let heights: HashMap<_, _> = fits.iter().map(|f| (f.id.as_str(), f.height)).collect();
-                for node in &mut self.doc.nodes {
+                for node in &mut self.doc_mut().nodes {
                     if let Some(&height) = heights.get(node.id.as_str()) {
                         fit(node, height);
                     }
@@ -342,7 +505,7 @@ impl Board {
         if cards.is_empty() {
             return BoardDelta::default();
         }
-        self.dirty = true;
+        self.changed();
         let mut patch = Patch::default();
         let touched = cards.iter().map(|c| c.id.as_str()).collect();
         self.reflow(&touched, &mut patch);
@@ -351,37 +514,51 @@ impl Board {
 
     pub fn undo(&mut self) -> Option<BoardDelta> {
         let patch = self.undo.pop()?;
-        restore_items(&mut self.doc.nodes, &patch.nodes, &patch.node_order, true);
-        restore_items(&mut self.doc.edges, &patch.edges, &patch.edge_order, true);
+        let doc = self.doc_mut();
+        for m in &patch.moves {
+            let n = &mut doc.nodes[m.index];
+            (n.x, n.y) = m.from;
+        }
+        restore_items(&mut doc.nodes, &patch.nodes, &patch.node_order, true);
+        restore_items(&mut doc.edges, &patch.edges, &patch.edge_order, true);
         let delta = self.delta(&patch, Vec::new(), true);
         self.redo.push(patch);
         self.open_group = None;
-        self.dirty = true;
+        self.changed();
         Some(delta)
     }
 
     pub fn redo(&mut self) -> Option<BoardDelta> {
         let patch = self.redo.pop()?;
-        restore_items(&mut self.doc.nodes, &patch.nodes, &patch.node_order, false);
-        restore_items(&mut self.doc.edges, &patch.edges, &patch.edge_order, false);
+        let doc = self.doc_mut();
+        for m in &patch.moves {
+            let n = &mut doc.nodes[m.index];
+            (n.x, n.y) = m.to;
+        }
+        restore_items(&mut doc.nodes, &patch.nodes, &patch.node_order, false);
+        restore_items(&mut doc.edges, &patch.edges, &patch.edge_order, false);
         let delta = self.delta(&patch, Vec::new(), false);
         self.undo.push(patch);
         self.open_group = None;
-        self.dirty = true;
+        self.changed();
         Some(delta)
     }
 
-    fn record(&mut self, patch: Patch, group: Option<String>) {
+    fn record(&mut self, mut patch: Patch, group: Option<String>) {
         if patch.is_empty() {
             return;
         }
-        self.dirty = true;
+        self.changed();
         self.redo.clear();
         let merge = group.is_some() && group == self.open_group && !self.undo.is_empty();
         if merge {
             let top = self.undo.last_mut().expect("hay pasos para deshacer");
-            merge_order(&mut top.node_order, patch.node_order, &top.nodes, &patch.nodes);
-            merge_order(&mut top.edge_order, patch.edge_order, &top.edges, &patch.edges);
+            if !top.nodes.is_empty() || top.node_order.is_some() {
+                patch.expand_moves(&self.doc.nodes);
+            }
+            top.merge_moves(patch.moves);
+            merge_order(&self.doc.nodes, &mut top.node_order, patch.node_order, &top.nodes, &patch.nodes);
+            merge_order(&self.doc.edges, &mut top.edge_order, patch.edge_order, &top.edges, &patch.edges);
             merge_changes(&mut top.nodes, patch.nodes);
             merge_changes(&mut top.edges, patch.edges);
             top.compact();
@@ -396,12 +573,17 @@ impl Board {
                 self.undo.remove(0);
             }
         }
+        static SEQUENCE: AtomicU64 = AtomicU64::new(0);
+        let top = self.undo.last_mut().expect("paso registrado");
+        top.sequence = SEQUENCE.fetch_add(1, Ordering::Relaxed);
+        top.bytes = top.estimated_bytes();
         self.open_group = group;
     }
 
     /// El parche ya contiene los valores que recibe la interfaz en cada dirección.
     fn delta(&self, patch: &Patch, created: Vec<String>, backward: bool) -> BoardDelta {
         let mut delta = BoardDelta { created, ..BoardDelta::default() };
+        delta.cards.extend(patch.moves.iter().map(|m| card_of(&self.doc.nodes[m.index])));
         for (id, before, after) in &patch.nodes {
             match if backward { before } else { after } {
                 Some(n) => delta.cards.push(card_of(n)),
@@ -419,6 +601,9 @@ impl Board {
         if patch.node_order.is_some() || patch.nodes.iter().any(|c| c.1.is_none()) {
             delta.order = Some(keys(&self.doc.nodes));
         }
+        if backward && patch.edge_order.is_some() {
+            delta.arrow_order = Some(keys(&self.doc.edges));
+        }
         delta
     }
 
@@ -432,7 +617,7 @@ impl Board {
                 let id = self.fresh_id();
                 let mut node = Node::text(id.clone(), x.round(), y.round(), w.round(), h.round(), text);
                 node.color = clean(color);
-                self.doc.nodes.push(node);
+                self.doc_mut().nodes.push(node);
                 Ok(vec![id])
             }
             Op::AddConnected { from, text } => {
@@ -441,7 +626,7 @@ impl Board {
                 let h = estimate_height(&text, w);
                 let (x, y) = self.child_spot(parent, w, h);
                 let id = self.fresh_id();
-                self.doc.nodes.push(Node::text(id.clone(), x, y, w, h, text));
+                self.doc_mut().nodes.push(Node::text(id.clone(), x, y, w, h, text));
                 self.connect(&from, &id, None);
                 Ok(vec![id])
             }
@@ -461,7 +646,7 @@ impl Board {
                 let h = estimate_height(&text, w);
                 let (x, y) = self.free_spot(sibling.x, sibling.y + sibling.height + GAP_Y, w, h);
                 let id = self.fresh_id();
-                self.doc.nodes.push(Node::text(id.clone(), x, y, w, h, text));
+                self.doc_mut().nodes.push(Node::text(id.clone(), x, y, w, h, text));
                 Ok(vec![id])
             }
             Op::SetText { id, text } => {
@@ -474,11 +659,10 @@ impl Board {
             }
             Op::Move { ids, dx, dy } => {
                 let set: HashSet<&str> = ids.iter().map(String::as_str).collect();
-                for n in self.doc.nodes.iter_mut().filter(|n| set.contains(n.id.as_str())) {
-                    edit(&mut patch.nodes, n, |n| {
-                        n.x = (n.x + dx).round();
-                        n.y = (n.y + dy).round();
-                    });
+                for (i, n) in self.doc_mut().nodes.iter_mut().enumerate() {
+                    if set.contains(n.id.as_str()) {
+                        patch.move_to(i, n, n.x + dx, n.y + dy);
+                    }
                 }
                 self.reflow(&set, patch);
                 Ok(Vec::new())
@@ -496,10 +680,10 @@ impl Board {
             Op::SetColor { ids, color } => {
                 let color = clean(color);
                 let set: HashSet<&str> = ids.iter().map(String::as_str).collect();
-                for n in self.doc.nodes.iter_mut().filter(|n| set.contains(n.id.as_str())) {
+                for n in self.doc_mut().nodes.iter_mut().filter(|n| set.contains(n.id.as_str())) {
                     edit(&mut patch.nodes, n, |n| n.color = color.clone());
                 }
-                for e in self.doc.edges.iter_mut().filter(|e| set.contains(e.id.as_str())) {
+                for e in self.doc_mut().edges.iter_mut().filter(|e| set.contains(e.id.as_str())) {
                     edit(&mut patch.edges, e, |e| e.color = color.clone());
                 }
                 Ok(Vec::new())
@@ -507,8 +691,8 @@ impl Board {
             Op::Delete { ids } => {
                 let set: HashSet<&str> = ids.iter().map(String::as_str).collect();
                 patch.node_order =
-                    delete(&mut self.doc.nodes, &mut patch.nodes, |n| set.contains(n.id.as_str()));
-                patch.edge_order = delete(&mut self.doc.edges, &mut patch.edges, |e| {
+                    delete(&mut self.doc_mut().nodes, &mut patch.nodes, |n| set.contains(n.id.as_str()));
+                patch.edge_order = delete(&mut self.doc_mut().edges, &mut patch.edges, |e| {
                     set.contains(e.id.as_str())
                         || set.contains(e.from_node.as_str())
                         || set.contains(e.to_node.as_str())
@@ -546,14 +730,14 @@ impl Board {
             }
             Op::ToFront { ids } => {
                 let set: HashSet<&str> = ids.iter().map(String::as_str).collect();
-                let before = keys(&self.doc.nodes);
-                let (front, back): (Vec<Node>, Vec<Node>) = std::mem::take(&mut self.doc.nodes)
-                    .into_iter()
-                    .partition(|n| set.contains(n.id.as_str()));
-                self.doc.nodes = back;
-                self.doc.nodes.extend(front);
-                if before.iter().ne(self.doc.nodes.iter().map(|n| &n.id)) {
-                    patch.node_order = Some((before, keys(&self.doc.nodes)));
+                let before: Slots = self.doc.nodes.iter().enumerate()
+                    .filter(|(_, n)| set.contains(n.id.as_str()))
+                    .map(|(i, n)| (i, n.id.clone())).collect();
+                let start = self.doc.nodes.len() - before.len();
+                if before.first().is_some_and(|(i, _)| *i != start) {
+                    let after = before.iter().enumerate().map(|(i, (_, id))| (start + i, id.clone())).collect();
+                    self.doc_mut().nodes.sort_by_key(|n| set.contains(n.id.as_str()));
+                    patch.node_order = Some((before, after));
                 }
                 Ok(Vec::new())
             }
@@ -570,7 +754,7 @@ impl Board {
                     node.id = id.clone();
                     node.x = (node.x + dx).round();
                     node.y = (node.y + dy).round();
-                    self.doc.nodes.push(node);
+                    self.doc_mut().nodes.push(node);
                     created.push(id);
                 }
                 let copies: Vec<Edge> = self
@@ -584,7 +768,7 @@ impl Board {
                     edge.id = unique_id(&mut used);
                     edge.from_node = map[&edge.from_node].clone();
                     edge.to_node = map[&edge.to_node].clone();
-                    self.doc.edges.push(edge);
+                    self.doc_mut().edges.push(edge);
                 }
                 Ok(created)
             }
@@ -605,7 +789,7 @@ impl Board {
     }
 
     fn node_mut(&mut self, id: &str) -> Result<&mut Node, NexoError> {
-        self.doc
+        self.doc_mut()
             .nodes
             .iter_mut()
             .find(|n| n.id == id)
@@ -613,7 +797,7 @@ impl Board {
     }
 
     fn edge_mut(&mut self, id: &str) -> Result<&mut Edge, NexoError> {
-        self.doc
+        self.doc_mut()
             .edges
             .iter_mut()
             .find(|e| e.id == id)
@@ -649,7 +833,7 @@ impl Board {
         let id = self.fresh_id();
         let mut edge = Edge::new(id.clone(), from.to_string(), from_side, to.to_string(), to_side);
         edge.label = label;
-        self.doc.edges.push(edge);
+        self.doc_mut().edges.push(edge);
         id
     }
 
@@ -658,8 +842,9 @@ impl Board {
         if set.is_empty() || self.doc.edges.is_empty() {
             return;
         }
-        let rects: HashMap<&str, Rect> = self.doc.nodes.iter().map(|n| (n.id.as_str(), n.rect())).collect();
-        for edge in self.doc.edges.iter_mut() {
+        let doc = self.doc_mut();
+        let rects: HashMap<&str, Rect> = doc.nodes.iter().map(|n| (n.id.as_str(), n.rect())).collect();
+        for edge in &mut doc.edges {
             if !(set.contains(edge.from_node.as_str()) || set.contains(edge.to_node.as_str())) {
                 continue;
             }
@@ -744,12 +929,10 @@ impl Board {
             layout::layered(&lnodes, &ledges)
         };
         let moved: Vec<String> = idx.iter().map(|&i| self.doc.nodes[i].id.clone()).collect();
+        let doc = self.doc_mut();
         for (k, &i) in idx.iter().enumerate() {
             let (x, y) = positions[k];
-            edit(&mut patch.nodes, &mut self.doc.nodes[i], |node| {
-                node.x = x.round();
-                node.y = y.round();
-            });
+            patch.move_to(i, &mut doc.nodes[i], x, y);
         }
         self.reflow(&moved.iter().map(String::as_str).collect(), patch);
     }
@@ -769,7 +952,7 @@ impl Board {
         let mut ids = Vec::with_capacity(items.len());
         for (k, item) in items.iter().enumerate() {
             let id = unique_id(&mut used);
-            self.doc.nodes.push(Node::text(
+            self.doc_mut().nodes.push(Node::text(
                 id.clone(),
                 (bx + rel[k].0).round(),
                 (by + rel[k].1).round(),
@@ -782,7 +965,7 @@ impl Board {
         for (k, item) in items.iter().enumerate() {
             if let Some(parent) = item.parent {
                 let id = unique_id(&mut used);
-                self.doc
+                self.doc_mut()
                     .edges
                     .push(Edge::new(id, ids[parent].clone(), Side::Right, ids[k].clone(), Side::Left));
             }
@@ -1083,6 +1266,95 @@ mod tests {
         assert_eq!(d.arrows, b.arrows());
         assert_eq!(d.arrows[0].from_side, Side::Right);
         assert_eq!(b.fit_heights(&[]), BoardDelta::default());
+    }
+
+    #[test]
+    fn sparse_deletes_and_reordering_restore_non_adjacent_cards_and_edges() {
+        let mut b = Board::new(CanvasDoc::default());
+        let ids = b.apply(Op::PasteList {
+            text: "A\n\tB\n\tC\n\tD\nE\n\tF\n\tG".into(), x: 0., y: 0.,
+        }, None).unwrap().created;
+        let before = b.doc.clone();
+        let group = Some("sparse".to_owned());
+        let chosen = |i: usize, j: usize| vec![ids[i].clone(), ids[j].clone()];
+        b.apply(Op::Delete { ids: chosen(1, 5) }, group.clone()).unwrap();
+        let patch = b.undo.last().unwrap();
+        assert_eq!(patch.node_order.as_ref().unwrap().0.len(), 2);
+        assert_eq!(patch.edge_order.as_ref().unwrap().0.len(), 2);
+        b.apply(Op::ToFront { ids: chosen(0, 3) }, group.clone()).unwrap();
+        b.apply(Op::Delete { ids: chosen(2, 3) }, group.clone()).unwrap();
+        b.apply(Op::Move { ids: chosen(0, 6), dx: 30., dy: 50. }, group).unwrap();
+        let after = b.doc.clone();
+        for _ in 0..3 {
+            let delta = b.undo().unwrap();
+            assert_eq!(delta.arrow_order, Some(keys(&before.edges)));
+            assert_eq!(b.doc, before);
+            b.redo().unwrap();
+            assert_eq!(b.doc, after);
+        }
+    }
+
+    #[test]
+    fn full_history_round_trips_mixed_edits_and_selections() {
+        let mut b = Board::new(CanvasDoc::default());
+        b.apply(Op::PasteList { text: "A\n\tB\n\tC\n".repeat(10), x: 0., y: 0. }, None).unwrap();
+        let mut snapshots = vec![b.doc.clone()];
+        let mut rng = fastrand::Rng::with_seed(91);
+        for step in 0..MAX_UNDO {
+            let group = Some(format!("paso {step}"));
+            let pick = |b: &Board, rng: &mut fastrand::Rng| {
+                b.doc.nodes[rng.usize(0..b.doc.nodes.len())].id.clone()
+            };
+            let id = pick(&b, &mut rng);
+            b.apply(Op::SetText { id, text: format!("Texto {step}") }, group.clone()).unwrap();
+            for _ in 0..3 {
+                let id = pick(&b, &mut rng);
+                let ids = vec![id.clone(), pick(&b, &mut rng)];
+                let op = match rng.usize(0..6) {
+                    0 => Op::ToFront { ids },
+                    1 if b.doc.nodes.len() > 5 => Op::Delete { ids: vec![id] },
+                    2 => Op::AddConnected { from: id, text: "Idea".into() },
+                    3 => Op::Arrange { ids },
+                    _ => Op::Move { ids, dx: 30., dy: -10. },
+                };
+                b.apply(op, group.clone()).unwrap();
+            }
+            snapshots.push(b.doc.clone());
+        }
+        assert_eq!(b.history_len(), MAX_UNDO);
+        for expected in snapshots.iter().rev().skip(1) {
+            b.undo().unwrap();
+            assert_eq!(&b.doc, expected);
+        }
+        assert!(!b.can_undo());
+        for expected in snapshots.iter().skip(1) {
+            b.redo().unwrap();
+            assert_eq!(&b.doc, expected);
+        }
+        assert!(!b.can_redo());
+    }
+
+    #[test]
+    fn grouped_movement_stores_coordinates_and_keeps_metadata() {
+        let mut b = Board::new(CanvasDoc::default());
+        let id = add(&mut b, 0., 0., &"á".repeat(100_000));
+        b.doc_mut().nodes[0].extra.insert("custom".into(), serde_json::json!(["ext"]));
+        let other = add(&mut b, 400., 0., "Otra");
+        let before = b.doc.clone();
+        let group = Some("drag".to_owned());
+        for ids in [vec![id.clone()], vec![other.clone(), id.clone()]] {
+            b.apply(Op::Move { ids, dx: 10., dy: 20. }, group.clone()).unwrap();
+        }
+        let patch = b.undo.last().unwrap();
+        assert!(patch.nodes.is_empty() && patch.moves.len() == 2 && patch.bytes < 1024);
+        let moved = b.doc.clone();
+        b.apply(Op::Delete { ids: vec![id] }, None).unwrap();
+        b.undo().unwrap();
+        assert_eq!(b.doc, moved);
+        b.undo().unwrap();
+        assert_eq!(b.doc, before);
+        b.redo().unwrap();
+        assert_eq!(b.doc, moved);
     }
 
     #[test]
