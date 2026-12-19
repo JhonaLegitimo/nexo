@@ -92,7 +92,8 @@ El menú ⋯ del panel tiene la lista completa de atajos.
 ## Consumo de memoria y CPU
 
 Medición local del 17 de diciembre de 2026 con la app instalada en macOS 27 y
-Apple Silicon. Cada fila resume 25 segundos con el panel en el mismo estado.
+Apple Silicon, antes de corregir la acumulación de puertos de la esquina activa.
+Cada fila resume 25 segundos con el panel en el mismo estado.
 La memoria es la huella física del proceso (`phys_footprint`, MB decimales).
 La CPU corresponde al tiempo de usuario y de sistema respecto a un núcleo.
 
@@ -126,6 +127,18 @@ y el historial de deshacer del tablero. Con el puntero quieto, la esquina espera
 el primer movimiento sin mantener un temporizador activo. Mientras el puntero se
 mueve, lo comprueba cada 160 ms en segundo plano y acelera al entrar en la esquina.
 El detector se suspende al apagar las pantallas o desactivarlo en Ajustes.
+
+### Puertos de la esquina activa
+
+En macOS 27.2.1, retirar el monitor global del ratón dejaba una referencia a un
+puerto Mach cerrado por cada pausa del puntero. Ahora Nexo reutiliza los monitores
+local y global mientras la esquina está habilitada. Al quedar el puntero quieto,
+solo se detiene el temporizador.
+
+En una prueba aislada con los monitores de AppKit y 8.500 ciclos simulados de
+movimiento y pausa, la versión anterior acumuló 8.500 referencias y su huella
+creció 6,78 MB. Con el cambio, el proceso empezó y terminó con 128 puertos y
+la huella pasó de 5,72 a 5,74 MB. La prueba excluye la ventana y los tableros.
 
 ### Prueba de rendimiento del núcleo
 

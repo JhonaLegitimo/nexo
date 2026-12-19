@@ -1,6 +1,46 @@
-import Foundation
+import AppKit
+import QuartzCore
 import Testing
 @testable import Nexo
+
+@Test @MainActor func idleCyclesReuseTheMouseMonitors() throws {
+    let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    defer { try? FileManager.default.removeItem(at: directory) }
+    let panel = PanelController(bridge: try CoreBridge(dataDir: directory.path))
+    var installations = 0
+    var removals = 0
+    var samples = 0
+    var move: (() -> Void)?
+    var corner: HotCorner? = HotCorner(position: .bottomRight, panel: panel, observeMovement: { moved in
+        installations += 1
+        move = moved
+        return { removals += 1 }
+    }, location: {
+        samples += 1
+        return CGPoint(x: 320, y: 240)
+    })
+
+    for _ in 0..<1_000 {
+        move?()
+        move?() // Mientras el temporizador funciona, el evento no vuelve a consultar la posición.
+        corner?.sample(at: CACurrentMediaTime() + 1)
+    }
+    #expect(samples == 2_000)
+    corner?.position = .topLeft
+    #expect(installations == 1)
+    #expect(removals == 0)
+
+    corner?.position = .none
+    move?() // Un último aviso en tránsito tampoco debe reactivar el temporizador.
+    #expect(samples == 2_000)
+    #expect(removals == 1)
+    corner?.position = .bottomLeft
+    #expect(installations == 2)
+    move?()
+    #expect(samples == 2_001)
+    corner = nil
+    #expect(removals == 2)
+}
 
 @Test func openingRequiresOneAndAHalfSecondsInOneCorner() {
     var gesture = CornerGesture()

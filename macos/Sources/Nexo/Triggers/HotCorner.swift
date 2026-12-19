@@ -67,9 +67,12 @@ struct CornerGesture {
     }
 }
 
-/// En reposo, el primer movimiento despierta el detector. Mientras el ratón
-/// se mueve, el temporizador reemplaza los avisos por cada evento del sistema.
+/// El primer movimiento despierta el detector. Mientras el ratón se mueve,
+/// el temporizador limita la frecuencia de las consultas de posición.
 final class HotCorner {
+    /// Devuelve el cierre que retira los dos monitores, o nil si faltó alguno.
+    typealias ObserveMovement = (@escaping () -> Void) -> (() -> Void)?
+
     var position: HotCornerPosition {
         didSet { if oldValue != position { reset() } }
     }
@@ -78,20 +81,23 @@ final class HotCorner {
     private var screens: [NSScreen] = []
     private var frames: [CGRect] = []
     private var timer: Timer?
-    private var globalMonitor: Any?
-    private var localMonitor: Any?
+    private let observeMovement: ObserveMovement
+    private var stopObserving: (() -> Void)?
     private var lastPoint: NSPoint?
     private var lastMove: TimeInterval = 0
-    private var pollingOnly = false
     private var gesture = CornerGesture()
     private var preview: CornerPreview?
     private var sleeping = false
     private var inactive = false
+    private var isEnabled: Bool { position != .none && !sleeping && !inactive }
 
-    init(position: HotCornerPosition, panel: PanelController, location: @escaping () -> NSPoint = { NSEvent.mouseLocation }) {
+    init(position: HotCornerPosition, panel: PanelController,
+         observeMovement: @escaping ObserveMovement = HotCorner.monitorMouse,
+         location: @escaping () -> NSPoint = { NSEvent.mouseLocation }) {
         self.position = position
         self.location = location
         self.panel = panel
+        self.observeMovement = observeMovement
         NotificationCenter.default.addObserver(self, selector: #selector(screensChanged),
             name: NSApplication.didChangeScreenParametersNotification, object: nil)
         let center = NSWorkspace.shared.notificationCenter
@@ -116,49 +122,47 @@ final class HotCorner {
     }
 
     private func reset() {
-        timer?.invalidate()
-        timer = nil
-        removeMonitors()
-        pollingOnly = false
+        stopSampling()
         dismissPreview()
         gesture = CornerGesture()
+        if position == .none {
+            stopObserving?()
+            stopObserving = nil
+        }
+        guard isEnabled else { return }
         screens = NSScreen.screens
         frames = screens.map(\.frame)
-        guard position != .none, !sleeping, !inactive else { return }
-        waitForMovement()
+        // En macOS 27, retirar el monitor global deja una referencia a un puerto
+        // Mach cerrado. Conserva ambos monitores entre pausas y cambios de pantalla.
+        guard stopObserving == nil else { return }
+        stopObserving = observeMovement { [weak self] in
+            guard let self, self.timer == nil else { return }
+            self.sample()
+        }
+        // Si AppKit no pudo instalar ambos avisos, sigue funcionando por muestreo.
+        if stopObserving == nil { schedule() }
     }
 
-    private func waitForMovement() {
+    private static func monitorMouse(_ moved: @escaping () -> Void) -> (() -> Void)? {
+        let events: NSEvent.EventTypeMask = [.mouseMoved, .leftMouseDragged]
+        guard let local = NSEvent.addLocalMonitorForEvents(matching: events, handler: { event in
+            moved()
+            return event
+        }) else { return nil }
+        guard let global = NSEvent.addGlobalMonitorForEvents(matching: events, handler: { _ in moved() }) else {
+            NSEvent.removeMonitor(local)
+            return nil
+        }
+        return {
+            NSEvent.removeMonitor(global)
+            NSEvent.removeMonitor(local)
+        }
+    }
+
+    private func stopSampling() {
         timer?.invalidate()
         timer = nil
         lastPoint = nil
-        let events: NSEvent.EventTypeMask = [.mouseMoved, .leftMouseDragged]
-        globalMonitor = NSEvent.addGlobalMonitorForEvents(matching: events) { [weak self] _ in
-            self?.pointerMoved()
-        }
-        localMonitor = NSEvent.addLocalMonitorForEvents(matching: events) { [weak self] event in
-            self?.pointerMoved()
-            return event
-        }
-        // Si AppKit no pudo instalar ambos avisos, sigue funcionando por muestreo.
-        if globalMonitor == nil || localMonitor == nil {
-            removeMonitors()
-            pollingOnly = true
-            schedule()
-        }
-    }
-
-    private func removeMonitors() {
-        if let globalMonitor { NSEvent.removeMonitor(globalMonitor) }
-        if let localMonitor { NSEvent.removeMonitor(localMonitor) }
-        globalMonitor = nil
-        localMonitor = nil
-    }
-
-    private func pointerMoved() {
-        guard globalMonitor != nil || localMonitor != nil else { return }
-        removeMonitors()
-        sample()
     }
 
     private func schedule() {
@@ -173,10 +177,9 @@ final class HotCorner {
         timer = next
     }
 
-    private func sample() {
-        guard let panel else { return }
+    func sample(at now: TimeInterval = CACurrentMediaTime()) {
+        guard isEnabled, let panel else { return }
         let point = location()
-        let now = CACurrentMediaTime()
         if point != lastPoint {
             lastPoint = point
             lastMove = now
@@ -197,9 +200,9 @@ final class HotCorner {
         case .close:
             panel.hide()
         }
-        guard position != .none, !sleeping, !inactive, globalMonitor == nil else { return }
-        if !pollingOnly && !gesture.isHolding && now - lastMove >= 0.45 {
-            waitForMovement()
+        guard isEnabled else { return }
+        if stopObserving != nil && !gesture.isHolding && now - lastMove >= 0.45 {
+            stopSampling()
         } else {
             schedule()
         }
@@ -211,7 +214,7 @@ final class HotCorner {
     }
 
     deinit {
-        removeMonitors()
+        stopObserving?()
         timer?.invalidate()
         preview?.close()
         NotificationCenter.default.removeObserver(self)
