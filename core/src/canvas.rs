@@ -12,7 +12,7 @@ use serde_json::{Map, Value};
 use crate::geometry::Rect;
 
 /// Lado de una tarjeta donde se ancla una flecha.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, uniffi::Enum)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, uniffi::Enum, Serialize, Deserialize)]
 pub enum Side {
     Top,
     Right,
@@ -42,7 +42,7 @@ impl Side {
 }
 
 /// Forma del extremo de una flecha: sin punta o con punta.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, uniffi::Enum)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, uniffi::Enum, Serialize, Deserialize)]
 pub enum EndKind {
     Plain,
     Arrow,
@@ -184,9 +184,16 @@ impl CanvasDoc {
     /// Repara lo mínimo para poder trabajar: ids únicos y tamaños válidos.
     fn fix_up(&mut self) {
         let mut seen: HashSet<String> = HashSet::new();
+        // Two reads of the same malformed import must yield the same repaired
+        // identities, otherwise an unchanged file looks like a fresh edit.
+        let mut fallback = fastrand::Rng::with_seed(0x4e65_786f);
+        let mut repaired = |seen: &mut HashSet<String>| loop {
+            let id = format!("{:016x}", fallback.u64(..));
+            if seen.insert(id.clone()) { break id; }
+        };
         for n in &mut self.nodes {
             if n.id.is_empty() || !seen.insert(n.id.clone()) {
-                n.id = unique_id(&mut seen);
+                n.id = repaired(&mut seen);
             }
             if !n.x.is_finite() {
                 n.x = 0.0;
@@ -203,7 +210,7 @@ impl CanvasDoc {
         }
         for e in &mut self.edges {
             if e.id.is_empty() || !seen.insert(e.id.clone()) {
-                e.id = unique_id(&mut seen);
+                e.id = repaired(&mut seen);
             }
         }
     }

@@ -32,7 +32,16 @@ final class CanvasView: NSView {
     var selectedArrows = Set<String>()
     var anchorCard: String?
     var hoverCard: String?
-    var drag: CanvasDrag = .none
+    var drag: CanvasDrag = .none {
+        didSet {
+            if case .none = drag {
+                bridge.dragging = false
+            } else if !bridge.dragging {
+                bridge.dragging = true
+            }
+            updateSyncInteraction()
+        }
+    }
     var layouts: [String: CardLayout] = [:]
     var flashCard: String?
     var flashTimer: Timer?
@@ -45,11 +54,27 @@ final class CanvasView: NSView {
         didSet { needsDisplay = true }
     }
 
-    var session: EditSession?
+    var session: EditSession? {
+        didSet { updateSyncInteraction() }
+    }
     var editorHost: EditorHost?
     var editorUndo = UndoManager()
     var labelField: NSTextField?
-    var labelArrow: String?
+    var labelArrow: String? {
+        didSet { updateSyncInteraction() }
+    }
+
+    private var holdingSync = false
+    var isInteracting: Bool {
+        if case .none = drag { return session != nil || labelArrow != nil }
+        return true
+    }
+
+    private func updateSyncInteraction() {
+        guard holdingSync != isInteracting else { return }
+        holdingSync = isInteracting
+        bridge.core.setEditing(editing: holdingSync)
+    }
 
     static let minScale: CGFloat = 0.15
     static let maxScale: CGFloat = 3

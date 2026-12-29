@@ -70,7 +70,8 @@ impl Store {
     pub fn open(dir: PathBuf) -> Result<Store, NexoError> {
         fs::create_dir_all(&dir)?;
         let store = Store { dir };
-        if store.list()?.is_empty() {
+        // Deleting the last synced board is intentional, including after a restart.
+        if store.list()?.is_empty() && !store.dir.join(".nexo-sync.json").exists() {
             store.create(INBOX)?;
         }
         Ok(store)
@@ -161,6 +162,10 @@ impl Store {
         if let Some(stamp) = self.save_if_current(id, doc, expected)? {
             return Ok(WriteOutcome::Saved(stamp));
         }
+        self.write_conflict(id, doc)
+    }
+
+    pub(crate) fn write_conflict(&self, id: &str, doc: &CanvasDoc) -> Result<WriteOutcome, NexoError> {
         let copy_id = self.unique_id(&format!("{id} (conflicto {})", today()));
         self.write_atomic(&self.path(&copy_id), doc.to_json().as_bytes(), None)?;
         Ok(WriteOutcome::Conflict { copy_id })
@@ -210,7 +215,7 @@ impl Store {
         Ok(())
     }
 
-    fn unique_id(&self, base: &str) -> String {
+    pub(crate) fn unique_id(&self, base: &str) -> String {
         if !self.path(base).exists() {
             return base.to_string();
         }
@@ -220,7 +225,7 @@ impl Store {
             .expect("siempre hay un nombre libre")
     }
 
-    fn write_atomic(&self, path: &Path, bytes: &[u8], expected: Option<&FileStamp>)
+    pub(crate) fn write_atomic(&self, path: &Path, bytes: &[u8], expected: Option<&FileStamp>)
         -> Result<Option<FileStamp>, NexoError>
     {
         let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("tablero");
@@ -265,11 +270,19 @@ pub fn sanitize(title: &str) -> String {
         .collect();
     let joined = replaced.split_whitespace().collect::<Vec<_>>().join(" ");
     let trimmed = joined.trim_start_matches('.').trim();
-    let limited: String = trimmed.chars().take(120).collect();
+    let mut limited: String = trimmed.chars().take(120).collect();
+    while limited.len() > 208 { limited.pop(); }
+    let limited = limited.trim_end_matches([' ', '.']);
+    let stem = limited.split('.').next().unwrap_or("").trim_end().to_ascii_uppercase();
+    let reserved = matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$")
+        || ["COM", "LPT"].iter().any(|prefix|
+            stem.strip_prefix(prefix).is_some_and(|n| n.chars().count() == 1 && "123456789¹²³".contains(n)));
     if limited.is_empty() {
         "Sin título".to_string()
+    } else if reserved {
+        format!("_{limited}")
     } else {
-        limited
+        limited.to_string()
     }
 }
 
@@ -307,6 +320,9 @@ mod tests {
         assert_eq!(sanitize("...oculto"), "oculto");
         assert_eq!(sanitize("   "), "Sin título");
         assert_eq!(sanitize("Línea\nnueva"), "Línea nueva");
+        assert_eq!(sanitize("con.txt"), "_con.txt");
+        assert_eq!(sanitize("LPT1"), "_LPT1");
+        assert_eq!(sanitize("Final. "), "Final");
     }
 
     #[test]

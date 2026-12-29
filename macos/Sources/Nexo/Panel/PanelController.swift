@@ -53,6 +53,7 @@ final class PanelController: NSObject, NSWindowDelegate {
     }
 
     func show(on target: NSScreen? = nil) {
+        bridge.core.scanForChanges()
         releaseTimer?.invalidate()
         releaseTimer = nil
         if NSApp.isHidden {
@@ -330,6 +331,27 @@ final class PanelController: NSObject, NSWindowDelegate {
             }
         } catch {
             showBanner(error.nexoMessage)
+        }
+    }
+
+    // El motor descarta la caché cuando instala una revisión remota. La vista
+    // conserva la selección y el encuadre si el tablero sigue disponible.
+    func refreshAfterSync(conflict: Bool) {
+        guard let canvas else { return }
+        let boards = reloadBoards()
+        if let id = currentBoard, boards.contains(where: { $0.id == id }) {
+            do {
+                canvas.reload(try bridge.core.openBoard(board: id))
+            } catch {
+                showBanner(error.nexoMessage)
+            }
+        } else {
+            canvas.unload()
+            currentBoard = nil
+            if let first = boards.first { open(board: first.id) }
+        }
+        if conflict {
+            showBanner("Otra edición quedó guardada en un tablero «Conflicto».")
         }
     }
 

@@ -6,3 +6,12 @@
 /macos/Sources/nexo_coreFFI/module.modulemap
 /macos/Sources/Nexo/Generated/
 .DS_Store
+node_modules/
+/windows/dist/
+/windows/src-tauri/target/
+/windows/src-tauri/gen/
+/cloudflare/.wrangler/
+/cloudflare/.cloudflare/
+/cloudflare/.dev.vars*
+/cloudflare/.env*
+*.tsbuildinfo

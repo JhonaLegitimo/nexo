@@ -1,0 +1,9 @@
+<svg xmlns:xlink="http://www.w3.org/1999/xlink" xmlns="http://www.w3.org/2000/svg" width="512" height="512" viewBox="0 0 512 512">
+<defs><linearGradient id="a" x1="0" y1="0" x2=".5" y2="1"><stop stop-color="#7866ff"/><stop offset="1" stop-color="#382b9e"/></linearGradient>
+<g id="card"><rect width="152" height="72" rx="17" fill="white"/><rect x="17" y="39" width="118" height="10" rx="5" fill="#d1d1dc"/></g></defs>
+<rect x="22" y="22" width="468" height="468" rx="105" fill="url(#a)"/>
+<path stroke="white" stroke-width="12" fill="none" d="M208 256C262 256 240 150 288 150M208 256C262 256 240 362 288 362"/>
+<path fill="white" d="M271 132l30 18-30 18zM271 344l30 18-30 18z"/>
+<use xlink:href="#card" x="58" y="220"/><use xlink:href="#card" x="302" y="114"/><use xlink:href="#card" x="302" y="326"/>
+<rect x="75" y="236" width="68" height="13" rx="6" fill="#a882ff"/><rect x="319" y="130" width="68" height="13" rx="6" fill="#e89640"/><rect x="319" y="342" width="68" height="13" rx="6" fill="#45ce6d"/>
+</svg>

@@ -12,7 +12,7 @@ use crate::store::{BoardFile, FileStamp, Store};
 
 /// Un resultado. `match_start` y `match_len` están en unidades UTF-16
 /// dentro de `snippet`, listas para resaltar en Swift/AppKit.
-#[derive(Debug, Clone, PartialEq, uniffi::Record)]
+#[derive(Debug, Clone, PartialEq, uniffi::Record, serde::Serialize)]
 pub struct SearchHit {
     pub board: String,
     pub board_title: String,

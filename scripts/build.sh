@@ -45,6 +45,9 @@ mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
 cp "$BIN" "$APP/Contents/MacOS/Nexo"
 strip -x "$APP/Contents/MacOS/Nexo"
 cp macos/Info.plist "$APP/Contents/Info.plist"
+if [ -n "${NEXO_SYNC_URL:-}" ]; then
+    /usr/bin/plutil -insert NexoSyncURL -string "$NEXO_SYNC_URL" "$APP/Contents/Info.plist"
+fi
 cp build/AppIcon.icns "$APP/Contents/Resources/AppIcon.icns"
 codesign --force --sign - --timestamp=none "$APP"
 

@@ -2,7 +2,7 @@ import AppKit
 import ServiceManagement
 
 /// Ajustes: atajo, esquina activa, carpeta de notas, inicio de sesión y fijar.
-final class SettingsWindowController: NSWindowController, NSWindowDelegate {
+final class SettingsWindowController: NSWindowController, NSWindowDelegate, NSTextFieldDelegate {
     private weak var app: AppDelegate?
     private let recorder = ShortcutRecorder()
     private let shortcutNote = NSTextField(wrappingLabelWithString: "")
@@ -10,6 +10,13 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
     private let cornerNote = NSTextField(wrappingLabelWithString: "")
     private let cornerSettingsButton = NSButton(title: "Abrir Esquinas activas…", target: nil, action: nil)
     private let folderLabel = NSTextField(labelWithString: "")
+    private let server = NSTextField()
+    private let syncNote = NSTextField(wrappingLabelWithString: "")
+    private let link = NSButton(title: "Vincular por correo…", target: nil, action: nil)
+    private let confirm = NSButton(title: "Confirmar vinculación", target: nil, action: nil)
+    private let disconnect = NSButton(title: "Desvincular", target: nil, action: nil)
+    private let retry = NSButton(title: "Sincronizar ahora", target: nil, action: nil)
+    private var fingerprint: String?
     private let loginCheckbox = NSButton(checkboxWithTitle: "Abrir Nexo al iniciar sesión", target: nil, action: nil)
     private let loginNote = NSTextField(wrappingLabelWithString: "")
     private let pinCheckbox = NSButton(checkboxWithTitle: "Mantener el panel encima de las demás ventanas", target: nil, action: nil)
@@ -17,7 +24,7 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
     init(app: AppDelegate) {
         // El contenido llega hasta arriba, bajo la barra de título, para que el
         // fondo de Nexo cubra toda la ventana.
-        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 600, height: 412),
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 600, height: 578),
                               styleMask: [.titled, .closable, .fullSizeContentView], backing: .buffered, defer: false)
         window.titlebarAppearsTransparent = true
         window.title = "Ajustes de Nexo"
@@ -79,6 +86,25 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
         let folderButtons = NSStackView(views: [changeFolder, showFolder])
         folderButtons.spacing = 8
 
+        server.placeholderString = "https://nexo-sync.ejemplo.workers.dev"
+        server.delegate = self
+        server.lineBreakMode = .byTruncatingMiddle
+        server.stringValue = Bundle.main.object(forInfoDictionaryKey: "NexoSyncURL") as? String ?? ""
+        syncNote.font = .systemFont(ofSize: 11)
+        syncNote.textColor = .secondaryLabelColor
+        for button in [link, confirm, retry, disconnect] {
+            button.bezelStyle = .rounded
+            button.target = self
+            button.applyGlassStyle()
+        }
+        link.action = #selector(linkDevice)
+        confirm.action = #selector(confirmDevice)
+        retry.action = #selector(syncNow)
+        disconnect.action = #selector(disconnectDevice)
+        let syncButtons = NSStackView(views: [link, confirm, retry, disconnect])
+        syncButtons.spacing = 6
+        syncButtons.alignment = .centerY
+
         loginCheckbox.target = self
         loginCheckbox.action = #selector(loginChanged)
         loginNote.font = .systemFont(ofSize: 11)
@@ -102,6 +128,9 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
             [label("General:"), loginCheckbox],
             [NSGridCell.emptyContentView, loginNote],
             [NSGridCell.emptyContentView, pinCheckbox],
+            [label("Sincronización:"), server],
+            [NSGridCell.emptyContentView, syncNote],
+            [NSGridCell.emptyContentView, syncButtons],
         ])
         grid.column(at: 0).xPlacement = .trailing
         grid.rowAlignment = .firstBaseline
@@ -111,7 +140,7 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
         for row in [1, 3, 8] {
             grid.row(at: row).topPadding = -4
         }
-        for row in [2, 5, 7] {
+        for row in [2, 5, 7, 10] {
             grid.row(at: row).topPadding = 10
         }
 
@@ -152,6 +181,66 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
         loginCheckbox.state = SMAppService.mainApp.status == .enabled ? .on : .off
         updateLoginNote()
         pinCheckbox.state = Prefs.shared.alwaysOnTop ? .on : .off
+        syncChanged(app.bridge.core.syncStatus())
+        if let error = app.syncError { syncNote.stringValue = error }
+    }
+
+    func syncChanged(_ state: SyncStatus) {
+        let linked = state.phase != "local" && state.phase != "auth"
+        if state.phase == "online" { fingerprint = nil }
+        if !state.server.isEmpty && (linked || server.stringValue.isEmpty) { server.stringValue = state.server }
+        server.isEditable = !linked
+        retry.isHidden = !linked
+        link.isHidden = linked
+        confirm.isHidden = fingerprint == nil || linked
+        disconnect.isHidden = state.phase == "local" || fingerprint != nil && !linked
+        if let fingerprint, !linked {
+            syncNote.stringValue = "Verifica que el navegador muestre \(fingerprint). Autoriza el equipo y confirma aquí para sincronizar todos los tableros."
+        } else {
+            syncNote.stringValue = state.message + (linked ? "" : ". Se sincronizarán todos tus tableros con este servidor.")
+        }
+    }
+
+    func controlTextDidChange(_ notification: Notification) {
+        guard let field = notification.object as? NSTextField, field === server, let app else { return }
+        fingerprint = nil
+        syncChanged(app.bridge.core.syncStatus())
+    }
+
+    @objc private func syncNow() {
+        app?.bridge.core.syncNow()
+    }
+
+    @objc private func linkDevice() {
+        guard let app else { return }
+        fingerprint = nil
+        confirm.isHidden = true
+        do {
+            let request = try app.bridge.core.prepareLink(server: server.stringValue)
+            guard let url = URL(string: request.url), NSWorkspace.shared.open(url) else {
+                syncNote.stringValue = "No se pudo abrir el navegador."
+                return
+            }
+            fingerprint = request.fingerprint
+            syncChanged(app.bridge.core.syncStatus())
+        } catch { syncNote.stringValue = error.nexoMessage }
+    }
+
+    @objc private func confirmDevice() {
+        guard let app, fingerprint != nil else { return }
+        do {
+            try app.bridge.core.confirmLink()
+            app.observeSync()
+        } catch { syncNote.stringValue = error.nexoMessage }
+    }
+
+    @objc private func disconnectDevice() {
+        guard let app else { return }
+        do {
+            try app.bridge.core.disconnectSync()
+            fingerprint = nil
+            app.observeSync()
+        } catch { syncNote.stringValue = error.nexoMessage }
     }
 
     private func updateCornerNote() {
@@ -223,6 +312,8 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
             guard response == .OK, let url = panel.url, let self, let app = self.app else { return }
             do {
                 try app.panel.switchFolder(to: url.path)
+                self.fingerprint = nil
+                app.resumeSync()
                 self.refresh()
             } catch {
                 let alert = NSAlert()

@@ -7,6 +7,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var hotKey: HotKey!
     private var hotCorner: HotCorner!
     private var settings: SettingsWindowController?
+    private var syncTimer: Timer?
+    private var lastSync: SyncStatus?
+    private(set) var syncError: String?
     /// `false` si macOS rechazó el atajo guardado.
     private(set) var hotKeyRegistered = true
 
@@ -15,6 +18,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         bridge = openCore()
         panel = PanelController(bridge: bridge)
         panel.openSettings = { [weak self] in self?.showSettings() }
+        resumeSync()
+        NSWorkspace.shared.notificationCenter.addObserver(
+            self, selector: #selector(didWake(_:)), name: NSWorkspace.didWakeNotification, object: nil
+        )
         statusItem = StatusItemController(app: self)
         hotKey = HotKey { [weak self] in self?.panel.toggle() }
         applyShortcut(Prefs.shared.shortcut)
@@ -26,7 +33,48 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationWillTerminate(_ notification: Notification) {
+        NSWorkspace.shared.notificationCenter.removeObserver(self)
+        syncTimer?.invalidate()
         panel?.prepareForQuit()
+    }
+
+    @objc private func didWake(_ notification: Notification) {
+        if bridge.core.syncStatus().phase != "local" { bridge.core.syncNow() }
+    }
+
+    func resumeSync() {
+        lastSync = nil
+        syncError = nil
+        do {
+            try bridge.core.resumeSync()
+        } catch {
+            syncError = error.nexoMessage
+        }
+        observeSync()
+    }
+
+    // Solo se consulta el estado local. El servidor notifica los cambios por WebSocket.
+    func observeSync() {
+        syncTimer?.invalidate()
+        refreshSync()
+        guard bridge.core.syncStatus().phase != "local" else { return }
+        let timer = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in
+            self?.refreshSync()
+        }
+        timer.tolerance = 0.25
+        syncTimer = timer
+    }
+
+    private func refreshSync() {
+        let state = bridge.core.syncStatus()
+        guard state != lastSync else { return }
+        if state.phase != "local" { syncError = nil }
+        settings?.syncChanged(state)
+        if state.generation != (lastSync?.generation ?? 0) {
+            guard panel.canvas?.isInteracting != true, !bridge.core.hasUnsaved() else { return }
+            panel.refreshAfterSync(conflict: state.conflicts > (lastSync?.conflicts ?? 0))
+        }
+        lastSync = state
     }
 
     /// Abrir Nexo otra vez (Finder, Spotlight) muestra el panel.

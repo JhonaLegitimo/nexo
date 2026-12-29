@@ -22,7 +22,7 @@ const PASTE_ROW_GAP: f64 = 16.0;
 const MAX_UNDO: usize = 300;
 
 /// Una tarjeta tal como la dibuja la interfaz.
-#[derive(Debug, Clone, PartialEq, uniffi::Record)]
+#[derive(Debug, Clone, PartialEq, uniffi::Record, serde::Serialize)]
 pub struct Card {
     pub id: String,
     /// "text", "file", "link" o "group".
@@ -36,7 +36,7 @@ pub struct Card {
 }
 
 /// Una flecha con sus lados y extremos ya resueltos.
-#[derive(Debug, Clone, PartialEq, uniffi::Record)]
+#[derive(Debug, Clone, PartialEq, uniffi::Record, serde::Serialize)]
 pub struct Arrow {
     pub id: String,
     pub from: String,
@@ -50,7 +50,7 @@ pub struct Arrow {
 }
 
 /// Lo que cambió tras una operación, para actualizar la interfaz.
-#[derive(Debug, Clone, Default, PartialEq, uniffi::Record)]
+#[derive(Debug, Clone, Default, PartialEq, uniffi::Record, serde::Serialize)]
 pub struct BoardDelta {
     pub cards: Vec<Card>,
     pub removed_cards: Vec<String>,
@@ -64,14 +64,15 @@ pub struct BoardDelta {
     pub created: Vec<String>,
 }
 
-#[derive(Debug, Clone, PartialEq, uniffi::Record)]
+#[derive(Debug, Clone, PartialEq, uniffi::Record, serde::Deserialize)]
 pub struct HeightFit {
     pub id: String,
     pub height: f64,
 }
 
 /// Todo lo que se puede hacer en un tablero.
-#[derive(Debug, Clone, PartialEq, uniffi::Enum)]
+#[derive(Debug, Clone, PartialEq, uniffi::Enum, serde::Deserialize)]
+#[serde(tag = "type")]
 pub enum Op {
     /// Nueva tarjeta. Ancho/alto ≤ 0 usan los valores por defecto.
     AddCard { x: f64, y: f64, width: f64, height: f64, text: String, color: Option<String> },
@@ -86,6 +87,9 @@ pub enum Op {
     SetColor { ids: Vec<String>, color: Option<String> },
     /// Borra tarjetas y/o flechas (y las flechas de las tarjetas borradas).
     Delete { ids: Vec<String> },
+    /// El portapapeles ya recibió este texto. Si la tarjeta cambió entretanto,
+    /// no borrar ni una parte de la selección.
+    Cut { expected: HashMap<String, String> },
     Connect { from: String, to: String, label: Option<String> },
     SetLabel { id: String, label: Option<String> },
     SetEnds { id: String, from_end: EndKind, to_end: EndKind },
@@ -687,6 +691,17 @@ impl Board {
                     edit(&mut patch.edges, e, |e| e.color = color.clone());
                 }
                 Ok(Vec::new())
+            }
+            Op::Cut { expected } => {
+                let matched = self.doc.nodes.iter().filter(|n| {
+                    n.kind != "group" && expected.get(&n.id).is_some_and(|text| text == n.display_text())
+                }).count();
+                if matched != expected.len() || expected.is_empty() {
+                    return Err(NexoError::Io {
+                        msg: "La selección cambió. Se copió el texto y se conservaron las tarjetas.".into(),
+                    });
+                }
+                self.mutate(Op::Delete { ids: expected.into_keys().collect() }, patch)
             }
             Op::Delete { ids } => {
                 let set: HashSet<&str> = ids.iter().map(String::as_str).collect();

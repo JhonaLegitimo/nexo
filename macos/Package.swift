@@ -17,6 +17,9 @@ let package = Package(
             linkerSettings: [
                 .unsafeFlags(["-L", rustLib]),
                 .linkedLibrary("nexo_core"),
+                .linkedFramework("Security"),
+                .linkedFramework("CoreFoundation"),
+                .linkedFramework("SystemConfiguration"),
             ]
         ),
         .testTarget(name: "NexoTests", dependencies: ["Nexo"]),
