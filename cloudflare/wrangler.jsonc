@@ -1,0 +1,9 @@
+{
+  "$schema": "./node_modules/wrangler/config-schema.json",
+  "name": "nexo-sync",
+  "main": "src/index.ts",
+  "compatibility_date": "2026-01-15",
+  "durable_objects": { "bindings": [{ "name": "BOARDS", "class_name": "Workspace" }] },
+  "migrations": [{ "tag": "v1", "new_sqlite_classes": ["Workspace"] }],
+  "observability": { "enabled": false },
+}

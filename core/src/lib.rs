@@ -12,6 +12,8 @@ mod layout;
 mod paste;
 mod search;
 mod store;
+mod sync;
+pub use sync::{LinkRequest, SyncStatus};
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -43,21 +45,21 @@ impl From<std::io::Error> for NexoError {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, uniffi::Record)]
+#[derive(Debug, Clone, PartialEq, uniffi::Record, serde::Serialize)]
 pub struct BoardInfo {
     pub id: String,
     pub title: String,
     pub modified_ms: i64,
 }
 
-#[derive(Debug, Clone, PartialEq, uniffi::Record)]
+#[derive(Debug, Clone, PartialEq, uniffi::Record, serde::Serialize)]
 pub struct BoardSnapshot {
     pub info: BoardInfo,
     pub cards: Vec<Card>,
     pub arrows: Vec<Arrow>,
 }
 
-#[derive(Debug, Clone, PartialEq, uniffi::Record)]
+#[derive(Debug, Clone, PartialEq, uniffi::Record, serde::Serialize)]
 pub struct SaveReport {
     pub board: String,
     pub saved: bool,
@@ -69,6 +71,9 @@ pub struct SaveReport {
 struct Loaded {
     board: Board,
     stamp: Option<FileStamp>,
+    // A client can still be displaying this revision between a remote write
+    // and its next UI refresh. A late edit must get its own file.
+    superseded: bool,
 }
 
 struct Inner {
@@ -99,7 +104,7 @@ impl Inner {
             let (doc, stamp) = self.store.read(id)?;
             self.search.forget(id);
             self.loaded
-                .insert(id.to_string(), Loaded { board: Board::new(doc), stamp: Some(stamp) });
+                .insert(id.to_string(), Loaded { board: Board::new(doc), stamp: Some(stamp), superseded: false });
         }
         Ok(self.loaded.get_mut(id).expect("recién cargado"))
     }
@@ -127,7 +132,12 @@ impl Inner {
             conflict_copy,
             error,
         };
-        match self.store.write(id, &loaded.board.doc, loaded.stamp.as_ref()) {
+        let result = if loaded.superseded {
+            self.store.write_conflict(id, &loaded.board.doc)
+        } else {
+            self.store.write(id, &loaded.board.doc, loaded.stamp.as_ref())
+        };
+        match result {
             Ok(WriteOutcome::Saved(stamp)) => {
                 loaded.stamp = Some(stamp);
                 loaded.board.dirty = false;
@@ -147,6 +157,7 @@ impl Inner {
 /// Punto de entrada para la interfaz. Seguro entre hilos.
 #[derive(uniffi::Object)]
 pub struct NexoCore {
+    cloud: sync::Cloud,
     inner: Mutex<Inner>,
     writer: Mutex<()>,
     search_epoch: AtomicU64,
@@ -174,6 +185,10 @@ impl NexoCore {
             let (doc, stamp, revision) = {
                 let inner = self.lock();
                 let Some(l) = inner.loaded.get(&id) else { continue };
+                if l.superseded {
+                    ok = false;
+                    continue;
+                }
                 (l.board.doc.clone(), l.stamp, l.board.revision)
             };
             match write(&store, &id, &doc, stamp.as_ref()) {
@@ -202,6 +217,7 @@ impl NexoCore {
     pub fn new(data_dir: String) -> Result<Arc<Self>, NexoError> {
         let store = Store::open(PathBuf::from(data_dir))?;
         Ok(Arc::new(NexoCore {
+            cloud: Default::default(),
             writer: Mutex::new(()),
             search_epoch: AtomicU64::new(0),
             inner: Mutex::new(Inner { store, loaded: HashMap::new(), search: Default::default() }),
@@ -219,19 +235,25 @@ impl NexoCore {
 
     pub fn create_board(&self, title: String) -> Result<BoardInfo, NexoError> {
         let _writer = self.writer();
-        Ok(self.lock().store.create(&title)?.info())
+        let info = self.lock().store.create(&title)?.info();
+        self.cloud.changed();
+        Ok(info)
     }
 
     pub fn rename_board(&self, board: String, title: String) -> Result<BoardInfo, NexoError> {
         let _writer = self.writer();
         let mut inner = self.lock();
-        inner.flush_one(&board);
+        if let Some(error) = inner.flush_one(&board).and_then(|r| r.error) {
+            return Err(NexoError::Io { msg: error });
+        }
         let file = inner.store.rename(&board, &title)?;
         if let Some(mut loaded) = inner.loaded.remove(&board) {
             loaded.stamp = inner.store.stamp(&file.id);
             inner.loaded.insert(file.id.clone(), loaded);
         }
         inner.search.forget(&board);
+        self.cloud.changed();
+        sync::track_name(&inner.store, &board, Some(&file.id))?;
         Ok(file.info())
     }
 
@@ -239,13 +261,21 @@ impl NexoCore {
     pub fn trash_board(&self, board: String) -> Result<(), NexoError> {
         let _writer = self.writer();
         let mut inner = self.lock();
+        if let Some(error) = inner.flush_one(&board).and_then(|r| r.error) {
+            return Err(NexoError::Io { msg: error });
+        }
+        inner.store.trash(&board)?;
         inner.loaded.remove(&board);
         inner.search.forget(&board);
-        inner.store.trash(&board)
+        self.cloud.changed();
+        sync::track_name(&inner.store, &board, None)
     }
 
     pub fn open_board(&self, board: String) -> Result<BoardSnapshot, NexoError> {
         let mut inner = self.lock();
+        if inner.loaded.get(&board).is_some_and(|l| l.superseded && !l.board.dirty) {
+            inner.loaded.remove(&board);
+        }
         inner.ensure_loaded(&board)?;
         inner.snapshot(&board)
     }
@@ -255,6 +285,7 @@ impl NexoCore {
         let _writer = self.writer();
         let mut inner = self.lock();
         let report = inner.flush_one(&board);
+        if report.is_some() { self.cloud.changed(); }
         if report.as_ref().is_none_or(|r| r.saved) {
             inner.loaded.remove(&board);
         }
@@ -276,6 +307,14 @@ impl NexoCore {
     /// Aplica una operación. Las que comparten `group` se deshacen juntas.
     pub fn apply(&self, board: String, op: Op, group: Option<String>) -> Result<BoardDelta, NexoError> {
         let mut inner = self.lock();
+        if inner.loaded.get(&board).is_some_and(|l| l.superseded && !l.board.dirty) {
+            if matches!(op, Op::Cut { .. } | Op::Delete { .. }) {
+                return Err(NexoError::Io { msg: "El tablero cambió en otro equipo. Revisa la selección antes de quitarla.".into() });
+            }
+            if !self.cloud.busy() {
+                inner.loaded.remove(&board);
+            }
+        }
         let delta = inner.ensure_loaded(&board)?.board.apply(op, group)?;
         inner.trim_history(HISTORY_BUDGET);
         Ok(delta)
@@ -318,7 +357,8 @@ impl NexoCore {
             let mut inner = self.lock();
             (inner.store.clone(), std::mem::take(&mut inner.search))
         };
-        let live = |id: &str| self.lock().loaded.get(id).map(|l| Arc::clone(&l.board.doc));
+        let live = |id: &str| self.lock().loaded.get(id)
+            .filter(|l| !l.superseded || l.board.dirty).map(|l| Arc::clone(&l.board.doc));
         let hits = cache.search(&store, live, cancelled, &query, limit.max(1) as usize);
         let mut inner = self.lock();
         if cancelled() {
@@ -331,7 +371,9 @@ impl NexoCore {
     /// Guarda las versiones pendientes en la cola de escritura. Devuelve false
     /// si la interfaz debe resolver un conflicto o mostrar un error con flush().
     pub fn save_pending(&self) -> bool {
-        self.save_snapshots(Store::save_if_current)
+        let ok = self.save_snapshots(Store::save_if_current);
+        self.cloud.changed();
+        ok
     }
 
     /// Guarda todo lo pendiente.
@@ -344,6 +386,7 @@ impl NexoCore {
             .filter(|(_, l)| l.board.dirty)
             .map(|(id, _)| id.clone())
             .collect();
+        if !dirty.is_empty() { self.cloud.changed(); }
         dirty.iter().filter_map(|id| inner.flush_one(id)).collect()
     }
 
@@ -363,7 +406,7 @@ impl NexoCore {
             return Ok(None);
         }
         let (doc, stamp) = inner.store.read(&board)?;
-        inner.loaded.insert(board.clone(), Loaded { board: Board::new(doc), stamp: Some(stamp) });
+        inner.loaded.insert(board.clone(), Loaded { board: Board::new(doc), stamp: Some(stamp), superseded: false });
         inner.search.forget(&board);
         Ok(Some(inner.snapshot(&board)?))
     }

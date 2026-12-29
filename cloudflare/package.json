@@ -1,0 +1,22 @@
+{
+  "name": "nexo-sync",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "wrangler dev",
+    "test": "npm run check && node --test test/*.test.mjs",
+    "integration": "npm run check && node test/integration.mjs",
+    "check": "tsc --noEmit && wrangler deploy --dry-run --outdir .wrangler/test",
+    "deploy": "cf deploy"
+  },
+  "dependencies": {
+    "jose": "^6.1.0"
+  },
+  "devDependencies": {
+    "@cloudflare/workers-types": "^4.20251201.0",
+    "cf": "^1.4.0",
+    "typescript": "^5.9.3",
+    "wrangler": "^4.50.0",
+    "miniflare": "^4.20251201.0"
+  }
+}

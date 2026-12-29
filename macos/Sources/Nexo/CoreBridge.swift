@@ -6,6 +6,18 @@ final class CoreBridge {
     /// Avisos de guardado que la interfaz debe mostrar (conflictos, errores).
     var onSaveIssues: (([SaveReport]) -> Void)?
     private var saveTimer: Timer?
+    // El lienzo aplica pasos de arrastre en memoria. Solo el último llega al disco y a la nube.
+    var dragging = false {
+        didSet {
+            guard dragging != oldValue else { return }
+            if dragging {
+                saveTimer?.invalidate()
+                saveTimer = nil
+            } else if core.hasUnsaved() {
+                scheduleSave()
+            }
+        }
+    }
     private let saves = DispatchQueue(label: "local.nexo.saves", qos: .utility)
     private let searches = DispatchQueue(label: "local.nexo.search", qos: .userInitiated)
     private var pendingSearch: DispatchWorkItem?
@@ -29,6 +41,7 @@ final class CoreBridge {
     }
 
     func scheduleSave() {
+        guard !dragging else { return }
         if let saveTimer, saveTimer.isValid {
             saveTimer.fireDate = Date(timeIntervalSinceNow: 0.5)
             return

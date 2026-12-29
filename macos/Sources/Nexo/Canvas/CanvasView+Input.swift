@@ -724,18 +724,31 @@ extension CanvasView {
 
     // MARK: Acciones de edición estándar (⌘C, ⌘V, ⌘Z…)
 
-    @objc func copy(_ sender: Any?) {
+    private func copySelection() -> Bool {
         guard let text = outlineText(), !text.isEmpty else {
             NSSound.beep()
-            return
+            return false
         }
         NSPasteboard.general.clearContents()
-        NSPasteboard.general.setString(text, forType: .string)
+        guard NSPasteboard.general.setString(text, forType: .string) else {
+            controller?.showBanner("No se pudo copiar. Se conservan las tarjetas.")
+            return false
+        }
+        return true
+    }
+
+    @objc func copy(_ sender: Any?) {
+        _ = copySelection()
     }
 
     @objc func cut(_ sender: Any?) {
-        copy(sender)
-        deleteSelection()
+        guard let model else { return }
+        var expected: [String: String] = [:]
+        for id in selectedCards {
+            if let card = model.cards[id], card.kind != "group" { expected[id] = card.text }
+        }
+        guard copySelection() else { return }
+        if perform(.cut(expected: expected)) != nil { select(nil) }
     }
 
     @objc func paste(_ sender: Any?) {

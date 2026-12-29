@@ -7,10 +7,54 @@ y gasta menos memoria.
 
 - **Núcleo en Rust** (`core/`): tableros, guardado, deshacer, búsqueda, «Ordenar» y «pegar lista».
 - **Interfaz nativa en Swift/AppKit** (`macos/`): un panel flotante, el lienzo y la barra lateral.
+- **Windows x64 con Tauri 2 y React** (`windows/`) comparte el núcleo Rust y el formato de Mac.
+- **[Sincronización opcional con Cloudflare](docs/sincronizacion.md)** entre los equipos que vincules por correo.
 - **Tus notas son archivos normales**: `~/Nexo/*.canvas`, en formato [JSON Canvas](https://jsoncanvas.org),
   que también abre Obsidian.
 
-## Compilar e instalar
+## Pasar una nota entre equipos
+
+1. En los dos equipos, abre **Ajustes → Sincronización → Vincular por correo**. Usa el mismo
+   servidor, comprueba el identificador y confirma la vinculación en cada app.
+2. Pega texto en el lienzo o crea una tarjeta. Si estás editando, termina con Esc.
+3. En el segundo equipo, selecciona la tarjeta con un clic y usa **Ctrl+X** en Windows
+   o **⌘X** en Mac. Pega el texto en cualquier aplicación. Nexo sincroniza la retirada de
+   la tarjeta. Para conservarla, usa Ctrl+C o ⌘C.
+
+Cada equipo conserva su propio portapapeles. Sin vincular, Nexo funciona en local.
+
+## Windows
+
+Desde una distribución preparada, ejecuta el instalador x64 o descomprime el ZIP
+completo y abre `nexo.exe`. Mantén `WebView2Loader.dll` junto al ejecutable si está incluida.
+El botón de cierre oculta el panel. El menú del icono de la bandeja permite salir de Nexo.
+
+| Acción | Atajo de Windows |
+| --- | --- |
+| Mostrar u ocultar el panel desde cualquier app | Ctrl+Alt+N, configurable en Ajustes |
+| Esquina activa | 1,5 s en la esquina inferior derecha por defecto. Retira el puntero para cancelar |
+| Crear, editar y terminar | Ctrl+N, Intro y Esc |
+| Crear una idea conectada o hermana | Tab y Mayús+Tab |
+| Cortar, copiar o pegar una lista | Ctrl+X, Ctrl+C y Ctrl+V |
+| Casillas y orden automático | Ctrl+Mayús+L y Ctrl+Mayús+O |
+| Deshacer y rehacer | Ctrl+Z y Ctrl+Y |
+| Buscar, crear tablero y cambiar la barra lateral | Ctrl+F, Ctrl+Mayús+N y Ctrl+Alt+S |
+| Zoom y encuadre | Ctrl+rueda, Ctrl+0 y Ctrl+1 |
+| Ajustes y todos los atajos | Ctrl+, y F1 |
+
+Para compilar, instala [los requisitos de Tauri en Windows](https://v2.tauri.app/start/prerequisites/),
+Rust estable x64 y Node.js 22.12 o posterior. Desde la raíz, en PowerShell,
+establece opcionalmente `NEXO_SYNC_URL` para precargar el servidor en Ajustes.
+
+```powershell
+./scripts/build-windows.ps1
+```
+
+El script instala las dependencias fijadas en el archivo de bloqueo de npm, ejecuta
+las pruebas de React y deja el instalador NSIS y el ZIP en `build/releases/`. Para
+desarrollo, desde `windows/` usa `npm ci` y `npm run tauri dev`.
+
+## Compilar e instalar en Mac
 
 Requisitos: macOS 14 o posterior, Rust (`cargo`) y las Command Line Tools de Apple
 (`xcode-select --install`). No hace falta Xcode.
@@ -21,6 +65,9 @@ Requisitos: macOS 14 o posterior, Rust (`cargo`) y las Command Line Tools de App
 ```
 
 Después de cambiar el código, vuelve a correr `./scripts/build.sh` antes de `install.sh`.
+Si recibiste el ZIP de fuentes para Mac, descomprímelo y abre `Instalar Nexo.command`
+para ejecutar los dos pasos con el servidor preconfigurado. También puedes ejecutar
+`bash "Instalar Nexo.command"` en Terminal dentro de la carpeta descomprimida.
 
 Después de compilar, puedes comprobar el núcleo, el lienzo, la edición de texto,
 las tareas en segundo plano y los gestos de la esquina.
@@ -38,7 +85,7 @@ plugins="$(dirname "$(xcrun --find swiftc)")/../lib/swift/host/plugins/testing"
 swift test --package-path macos -Xswiftc -plugin-path -Xswiftc "$plugins"
 ```
 
-## Abrir Nexo
+## Abrir Nexo en Mac
 
 - **⌃⌥N** desde cualquier app (se cambia en Ajustes).
 - **Esquina activa**. Mantén el puntero 1,5 segundos en la esquina elegida en Ajustes
@@ -61,7 +108,7 @@ Ajustes del Sistema › Escritorio y Dock › Esquinas activas.
 El atajo y la esquina solo funcionan mientras Nexo está abierto. Para tenerlo siempre
 listo, marca «Abrir Nexo al iniciar sesión» en Ajustes (clic derecho en el icono).
 
-## Uso
+## Atajos de Mac
 
 | Acción | Cómo |
 | --- | --- |
@@ -92,7 +139,7 @@ El menú ⋯ del panel tiene la lista completa de atajos.
 - Si editas un tablero en otra app (Obsidian) mientras Nexo tiene cambios sin guardar,
   tu versión se guarda aparte como «Título (conflicto fecha).canvas» y Nexo te avisa.
 
-## Consumo de memoria y CPU
+## Consumo de memoria y CPU en Mac
 
 Medición local del 17 de diciembre de 2026 con la app instalada en macOS 27 y
 Apple Silicon, antes de corregir la acumulación de puertos de la esquina activa.
@@ -187,10 +234,12 @@ de tarjetas al final de cada ejecución.
 ## Estructura
 
 ```
-core/            núcleo Rust (nexo-core): canvas, store, board, layout, paste, search
+core/            núcleo Rust (nexo-core): canvas, store, board, layout, paste, search, sync
 uniffi-bindgen/  genera los enlaces Swift del núcleo
 macos/           app AppKit (Swift Package): panel, lienzo, barra lateral, ajustes
-scripts/         build.sh, install.sh, make-icon.swift
+windows/         interfaz React, TypeScript y aplicación Tauri con integración Win32
+cloudflare/      Worker, Durable Object con SQLite y pruebas de integración
+scripts/         compilación y empaquetado de Windows y macOS
 ```
 
 ## Pendiente
