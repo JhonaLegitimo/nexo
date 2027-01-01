@@ -22,16 +22,21 @@ enum CardStyle {
         }
     }
 
-    static let paragraph: NSParagraphStyle = {
+    static let paragraph = makeParagraph(editing: false)
+    private static let editorParagraph = makeParagraph(editing: true)
+
+    private static func makeParagraph(editing: Bool) -> NSParagraphStyle {
         let p = NSMutableParagraphStyle()
         p.lineSpacing = 1
         p.lineBreakMode = .byWordWrapping
+        // TextKit ya cuenta el interlineado antes del siguiente párrafo.
+        if editing { p.paragraphSpacing = paragraphGap - p.lineSpacing }
         return p
-    }()
+    }
 
     /// Atributos del editor (texto en bruto, sin dibujar viñetas ni casillas).
     static var editorAttributes: [NSAttributedString.Key: Any] {
-        [.font: bodyFont, .foregroundColor: NSColor.labelColor, .paragraphStyle: paragraph]
+        [.font: bodyFont, .foregroundColor: NSColor.labelColor, .paragraphStyle: editorParagraph]
     }
 
     private static let measurer = NSLayoutManager()
@@ -122,6 +127,7 @@ final class CardLayout {
         let height: CGFloat
         let lineHeight: CGFloat
         let line: Int
+        let sourceRange: NSRange
     }
 
     let text: String
@@ -148,7 +154,10 @@ final class CardLayout {
         var paras: [Para] = []
         var y: CGFloat = 0
         let lines = source.components(separatedBy: "\n")
+        var offset = 0
         for (index, raw) in lines.enumerated() {
+            let range = NSRange(location: offset, length: raw.utf16.count)
+            offset = NSMaxRange(range) + 1
             let parsed = CardLayout.parse(raw)
             let indent = CGFloat(min(parsed.depth, 6)) * CardStyle.indentStep
             var font = CardStyle.bodyFont
@@ -172,7 +181,7 @@ final class CardLayout {
             if case .blank = parsed.kind {
                 let h = ceil(lineHeight * 0.6)
                 paras.append(Para(kind: .blank, text: NSAttributedString(), markerX: 0, textX: 0, y: y,
-                                  height: h, lineHeight: h, line: index))
+                                  height: h, lineHeight: h, line: index, sourceRange: range))
                 y += h + CardStyle.paragraphGap
                 continue
             }
@@ -182,7 +191,7 @@ final class CardLayout {
                                                    options: [.usesLineFragmentOrigin, .usesFontLeading])
             let height = max(lineHeight, ceil(measured.height))
             paras.append(Para(kind: parsed.kind, text: attributed, markerX: markerX, textX: textX, y: y,
-                              height: height, lineHeight: lineHeight, line: index))
+                              height: height, lineHeight: lineHeight, line: index, sourceRange: range))
             y += height + CardStyle.paragraphGap
             if case .heading = parsed.kind {
                 y += 3

@@ -77,12 +77,38 @@ final class EditorHost: NSView {
     }
 
     override var isFlipped: Bool { true }
+
+    /// La vista de lectura compacta líneas vacías y oculta marcas de formato.
+    /// Busca primero el párrafo pulsado y después la posición dentro del editor.
+    func insertionIndex(at point: CGPoint, in layout: CardLayout) -> Int {
+        let y = point.y - CardStyle.padY
+        guard let para = layout.paras.last(where: { $0.y <= y }) ?? layout.paras.first,
+              let manager = textView.layoutManager else { return 0 }
+        let range = para.sourceRange
+        guard range.length > 0 else { return range.location }
+        let glyph = manager.glyphIndexForCharacter(at: range.location)
+        let line = manager.lineFragmentRect(forGlyphAt: glyph, effectiveRange: nil)
+        let localY = textView.textContainerOrigin.y + line.minY + max(0, y - para.y)
+        let index = textView.characterIndexForInsertion(at: CGPoint(x: point.x, y: localY))
+        return min(NSMaxRange(range), max(range.location, index))
+    }
+
+    var caretRect: CGRect? {
+        guard let manager = textView.layoutManager, let container = textView.textContainer else { return nil }
+        let selection = textView.selectedRange()
+        guard selection.location != NSNotFound, selection.length == 0 else { return nil }
+        manager.ensureLayout(for: container)
+        let glyphs = manager.glyphRange(forCharacterRange: selection, actualCharacterRange: nil)
+        let rect = manager.boundingRect(forGlyphRange: glyphs, in: container)
+        let origin = textView.textContainerOrigin
+        return rect.offsetBy(dx: origin.x, dy: origin.y)
+    }
 }
 
 extension CanvasView: NSTextViewDelegate, NSTextFieldDelegate {
     // MARK: Editar el texto de una tarjeta
 
-    func beginEditing(_ id: String, group: String? = nil, isNew: Bool = false) {
+    func beginEditing(_ id: String, at point: CGPoint? = nil, group: String? = nil, isNew: Bool = false) {
         guard let model, let card = model.cards[id], card.kind == "text" else { return }
         if session != nil {
             endEditing()
@@ -102,10 +128,22 @@ extension CanvasView: NSTextViewDelegate, NSTextFieldDelegate {
             addSubview(host)
         }
         layoutEditor()
-        ensureVisible(model.rect(id) ?? .null)
+        if isNew { ensureVisible(model.rect(id) ?? .null) }
         window?.makeFirstResponder(textView)
-        textView.setSelectedRange(NSRange(location: (textView.string as NSString).length, length: 0))
+        let index = point.map {
+            host.insertionIndex(at: CGPoint(x: $0.x - card.x, y: $0.y - card.y), in: layout(for: card))
+        } ?? textView.string.utf16.count
+        textView.setSelectedRange(NSRange(location: index, length: 0))
+        revealCaret()
         needsDisplay = true
+    }
+
+    private func revealCaret() {
+        guard let host = editorHost, let rect = host.caretRect else { return }
+        let caret = host.textView.convert(rect, to: self)
+        if !bounds.contains(caret) {
+            ensureVisible(worldRect(caret))
+        }
     }
 
     private func makeEditorHost() -> EditorHost {
@@ -178,9 +216,7 @@ extension CanvasView: NSTextViewDelegate, NSTextFieldDelegate {
             layoutEditor()
             needsDisplay = true
         }
-        if let r = model.rect(current.cardId) {
-            ensureVisible(CGRect(x: r.minX, y: max(r.minY, r.maxY - 60), width: r.width, height: min(60, r.height)))
-        }
+        revealCaret()
     }
 
     func undoManager(for view: NSTextView) -> UndoManager? {

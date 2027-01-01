@@ -325,7 +325,7 @@ extension CanvasView {
         if let id = cardHit(w), let card = model?.cards[id] {
             switch card.kind {
             case "text":
-                beginEditing(id)
+                beginEditing(id, at: w)
             case "link":
                 if let url = URL(string: card.text) { NSWorkspace.shared.open(url) }
             case "file":
@@ -822,7 +822,7 @@ extension CanvasView {
                 select(id)
             }
             if card.kind == "text" {
-                menu.addItem(ActionItem("Editar", key: "\r", modifiers: []) { [weak self] in self?.beginEditing(id) })
+                menu.addItem(ActionItem("Editar", key: "\r", modifiers: []) { [weak self] in self?.beginEditing(id, at: w) })
                 menu.addItem(ActionItem("Nueva idea conectada", key: "\t", modifiers: []) { [weak self] in
                     self?.select(id)
                     self?.addChild()
